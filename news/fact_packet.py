@@ -167,6 +167,19 @@ def report_packet(story, names: dict, teams: dict, club_names: dict) -> dict | N
         update = health_update(story, pid, club, names[str(pid)], teams, club_names, section_lead=lead)
         if update:
             return update
+        player = re.escape(story.en[pid])
+        nickname = re.escape(club_names[club][1])
+        trip = re.match(
+            rf"{player}\s+traveled with the {nickname} and could return from an undisclosed injury "
+            rf"during their (?:two|three|four|five)-game road trip that begins at the [\w .'-]+ on "
+            rf"({'|'.join(WEEKDAYS)}) \([^\n()]+ ET;[^\n()]+\)\.", lead, re.I)
+        day = source_day(story)
+        if trip and (WEEKDAYS[trip[1].lower()] - day.weekday()) % 7 <= 1:
+            return {"version": 1, "source_hash": snapshot(story)["content_hash"],
+                    "actor_name": names[str(pid)]["ru"], "club_name": teams[club],
+                    "club_alias": list(club_names[club]),
+                    "claims": [{"subject": pid, "club": club, "kind": "possible_trip_return",
+                                "modality": "possible", "date": day.isoformat(), "evidence": trip[0]}]}
     english = story.en[pid]
     subject = r"[-\s]+".join(re.escape(part) for part in re.split(r"[-\s]+", english))
     weekday = "(" + "|".join(WEEKDAYS) + ")"
@@ -625,6 +638,9 @@ def render(packet: dict) -> str:
         parsed = date.fromisoformat(claim["date"])
         return f"{parsed.day} {MONTHS[parsed.month - 1]}"
     main = claims[0]
+    if main["kind"] == "possible_trip_return":
+        return (f"{packet['actor_name']} может вернуться в состав во время выезда\n\n"
+                f"Игрок отправился на выезд с «{packet['club_name']}».")
     if main["kind"] in HEALTH_UPDATES:
         actor = packet["actor_name"]
         club = packet["club_name"]
@@ -718,7 +734,7 @@ def revision(packet: dict) -> dict:
               "unit": c["duration_unit"]} for c in packet["claims"]], key=lambda item: item["subject"])}
     else:
         facts = {"modality": main["modality"]}
-        if main["kind"] in ("season_debut", "expected_debut", "injury_event"):
+        if main["kind"] in ("season_debut", "expected_debut", "injury_event", "possible_trip_return"):
             facts["action"] = main["kind"]
         if main.get("action_timezone"):
             facts["action_timezone"] = main["action_timezone"]
@@ -730,7 +746,8 @@ def revision(packet: dict) -> dict:
                       {"season_debut": "return", "expected_debut": "expected_return",
                        "activation": "activated", "injury_event": "injury",
                        "injury_duration": "injury", "recovery_estimate": "injury",
-                       "surgery_announced": "surgery", "match_absence": "unavailable"}.get(main["kind"], main["kind"])),
+                       "surgery_announced": "surgery", "match_absence": "unavailable",
+                       "possible_trip_return": "expected_return"}.get(main["kind"], main["kind"])),
             "facts": facts,
             "complete": True, "reasons": [], "references": []}
 
@@ -761,6 +778,8 @@ def expires_at(packet: dict) -> str | None:
         return None
     if main["kind"] == "match_absence":
         return main["start_at"]
+    if main["kind"] == "possible_trip_return":
+        return datetime.combine(date.fromisoformat(main["date"]) + timedelta(days=1), time.min, EASTERN).isoformat()
     days = 1 if main["kind"] in ("expected_return", "expected_debut") else 2
     basis = main.get("published_date", main["date"]) if main["kind"] == "injury_duration" else main["date"]
     if main["kind"] in ("expected_return", "expected_debut") and main.get("action_timezone"):
@@ -795,7 +814,8 @@ def verify(packet: dict, source: dict, body: str) -> list[str]:
     if (not isinstance(claims, list) or not claims or any(not isinstance(c, dict) for c in claims)
             or any(c.get("kind") not in ("practice", "expected_return", "signing", "left_game",
                                           "season_debut", "expected_debut", "activation", "injury_event",
-                                          "injury_duration", "draft_pick_trade", *HEALTH_UPDATES)
+                                          "injury_duration", "draft_pick_trade", "possible_trip_return",
+                                          *HEALTH_UPDATES)
                    for c in claims)):
         return ["нет поддержанных утверждений"]
     required = ("subject", "club", "kind", "date", "modality", "evidence")

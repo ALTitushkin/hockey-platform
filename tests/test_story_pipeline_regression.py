@@ -10,6 +10,30 @@ from news import publish, reconcile_stories, stories
 
 
 class StoryPipelineRegression(TestCase):
+    def test_hughes_trip_return_keeps_uncertainty_and_expires(self):
+        self.now = datetime(2026, 11, 29, 18, tzinfo=timezone.utc)
+        pid = 8480800
+        self.players = {str(pid): {"ru": "Куинн Хьюз", "surname": "Хьюз"}}
+        self.teams = {"MIN": "Миннесота"}
+        self.items = [self.item("hughes", "NHL Status Report: Hughes expected to return during Wild road trip",
+                                "MIN", pid)]
+        self.bodies = {"hughes": "## Minnesota Wild\n\n" + self.linked("Quinn Hughes", pid)
+                       + " traveled with the Wild and could return from an undisclosed injury during their "
+                       "three-game road trip that begins at the Chicago Blackhawks on Sunday (2 p.m. ET; Wild+)."}
+        with TemporaryDirectory() as tmp, patch.object(publish, "OUT", Path(tmp)), \
+                patch.object(stories, "STATE", Path(tmp) / "state.json"):
+            expired = datetime(2026, 11, 30, 5, tzinfo=timezone.utc)
+            stories.save_state({"since": self.now.isoformat(), "seen": {}})
+            self.advance(expired)
+            self.send.assert_not_called()
+            report = reconcile_stories.reconcile(Path(tmp), self.now.date(), expired)
+            self.assertEqual(report["counts"], {"expired": 1})
+        self.advance(self.now)
+        self.advance(self.now + timedelta(minutes=15))
+        self.send.assert_called_once()
+        self.assertIn("может вернуться", self.send.call_args.args[1])
+        self.assertEqual(self.counts(), {"published": 1})
+
     now = datetime(2026, 11, 27, 21, tzinfo=timezone.utc)
     pid = 8475151
     lead = ("Kyle Palmieri will be out for six-to-eight months with a torn ACL and meniscus in his "

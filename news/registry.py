@@ -41,7 +41,12 @@ def load() -> dict:
     except (OSError, ValueError):
         over = {}
     for pid, rec in over.get("players", {}).items():
-        reg["players"][pid] = {**reg["players"].get(pid, {}), **rec}
+        base = reg["players"].get(pid, {})
+        merged = {**base, **rec}
+        if base.get("status") == "confirmed" and rec.get("status") == "new" and not rec.get("ru"):
+            # An older discovery placeholder must not hide a subsequently verified name.
+            merged.update({key: base[key] for key in ("ru", "surname", "status")})
+        reg["players"][pid] = merged
     return reg
 
 
