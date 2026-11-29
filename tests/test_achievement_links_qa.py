@@ -122,7 +122,7 @@ class AchievementLinksQA(unittest.TestCase):
         draft = json.loads(publish.draft_path("2026-11-02", "weekly").read_text(encoding="utf-8"))
         self.assertIn(f'<a href="https://t.me/hockey_tests/42">{self.phrase}</a>', draft["text"])
         self.assertEqual(draft["data"]["achievements"][0]["message_id"], 42)
-        self.assertFalse(draft["data"]["auto"])
+        self.assertTrue(draft["data"]["auto"])
 
     def test_nightly_builds_persist_only_visible_highlights(self):
         event = SimpleNamespace(pid=1, text=self.phrase)

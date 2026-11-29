@@ -327,13 +327,35 @@ def single_injury_duration(story, pid, club, record, teams, club_names):
     if not english or not record.get("ru"):
         return None
     paragraphs = [p.strip() for p in story.text.strip().split("\n\n") if p.strip()]
-    if len(paragraphs) < 2:
+    if not paragraphs:
         return None
     lead = paragraphs[0]
     subject = r"[-\s]+".join(re.escape(part) for part in re.split(r"[-\s]+", english))
     city, nickname = club_names[club]
+    if club in ("NYR", "NYI") and not city:
+        city = "New York"
     owner = re.escape(" ".join(part for part in (city, nickname) if part))
     weekday = "(" + "|".join(WEEKDAYS) + ")"
+    words = "one two three four five six seven eight nine ten eleven twelve".split()
+    amount = "|".join(words)
+    announcement = re.fullmatch(
+        rf"{subject} will be out for ({amount})-to-({amount}) months with a torn ACL and meniscus "
+        rf"in his\s+(?:right|left) knee,\s+the {owner} announced on {weekday}\.", lead, re.I)
+    if announcement:
+        low, high = (words.index(value.lower()) + 1 for value in announcement.group(1, 2))
+        day = source_day(story)
+        delta = (day.weekday() - WEEKDAYS[announcement[3].lower()]) % 7
+        if low > high or delta > 1:
+            return None
+        announced = (day - timedelta(days=delta)).isoformat()
+        return {"version": 1, "source_hash": snapshot(story)["content_hash"], "actor_name": record["ru"],
+                "club_name": teams[club], "club_alias": list(club_names[club]),
+                "claims": [{"subject": pid, "club": club, "kind": "injury_duration", "modality": "confirmed",
+                            "date": announced, "published_date": announced, "date_role": "announcement",
+                            "duration_min": low, "duration_max": high, "duration_unit": "month",
+                            "evidence": lead}]}
+    if len(paragraphs) < 2:
+        return None
     match = re.fullmatch(
         rf"{subject} is out (?P<minimum>\d{{1,2}})[-–](?P<maximum>\d{{1,2}}) "
         rf"(?P<unit>days?|weeks?|months?) for (?:the )?{owner} because of a "
@@ -634,6 +656,9 @@ def render(packet: dict) -> str:
             return f"{n} {plural(n, ('день', 'дня', 'дней'))}"
         if len(claims) == 1:
             claim = claims[0]
+            if claim.get("date_role") == "announcement":
+                return (f"{packet['actor_name']} выбыл на {duration_text(claim)}\n\n"
+                        f"«{packet['club_name']}» сообщил о сроке {day(claim)}.")
             return (f"{packet['actor_name']} выбыл на {duration_text(claim)}\n\n"
                     f"Игрок «{packet['club_name']}» получил повреждение {day(claim)}; "
                     f"срок объявлен {day({**claim, 'date': claim['published_date']})}.")

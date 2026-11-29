@@ -209,7 +209,7 @@ def deliver_draft(msk: str, kind: str) -> str:
 
 
 def build_weekly(msk: str, review: bool, last_try: bool = True) -> str:
-    """Monday recap of the previous Mon–Sun. First releases always go to review."""
+    """Monday recap of the previous Mon–Sun, with normal guarded delivery."""
     start, end = weekly.period(msk)
     path = publish.draft_path(msk, "weekly")
     if path.exists():
@@ -223,20 +223,21 @@ def build_weekly(msk: str, review: bool, last_try: bool = True) -> str:
         return "pending"
     reg, teams = load()
     players = reg["players"]
-    named = {pid: player for pid, player in players.items() if player.get("ru") and player.get("surname")}
+    named = {pid: player for pid, player in players.items()
+             if player.get("ru") and player.get("surname") and player.get("status") == "confirmed"}
     if len(named) != len(players):
         print(f"— недельный выпуск: {len(players) - len(named)} записей реестра ждут подтверждения имени")
     data = weekly.collect(msk, named, scope=configured_scope())
-    data["achievements"] = achievements.load(publish.OUT, start, end, players,
+    data["achievements"] = achievements.load(publish.OUT, start, end, named,
                                               os.environ.get("NEWS_CHANNEL", ""), scope=configured_scope())
-    text, facts = weekly.render(data, players)
+    text, facts = weekly.render(data, named)
     if not text:
         return "nogames"
     if publish.visible_len(text) > 4096:
         raise RuntimeError("Недельный отчёт не помещается в сообщение: нужна редакторская сборка")
-    issues = guard.check(text, facts, players, teams, publish=True)
-    publish.save_draft(msk, text, issues, "Недельные итоги NHL · редакторская проверка", kind="weekly",
-                       data={**data, "auto": False})
+    issues = guard.check(text, facts, named, teams, publish=True)
+    publish.save_draft(msk, text, issues, "Недельные итоги NHL", kind="weekly",
+                       data={**data, "auto": not issues})
     print(text, "\n")
     print(f"— неделя: {start} — {end}; полевые: {len(data['skaters'])}; вратари: {len(data['goalies'])}")
     return deliver_draft(msk, "weekly") if review else ("guard" if issues else "ok")

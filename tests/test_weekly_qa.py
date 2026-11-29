@@ -35,22 +35,22 @@ class WeeklyQATests(unittest.TestCase):
             "goalies": [],
         }
 
-    def test_real_render_guard_and_save_always_require_owner_review(self):
+    def test_real_render_guard_and_save_allow_autopublish(self):
         with (
             patch.object(run, "load", return_value=({"players": self.players}, {})),
             patch.object(run.nhl, "pending_games", return_value=False) as pending,
             patch.object(weekly, "collect", return_value=self.data()),
             patch.dict(os.environ, {"NEWS_AUTO_PUBLISH": "1"}),
             patch.object(publish, "review", return_value=(True, "offline")) as review,
-            patch.object(publish, "auto_publish") as auto,
+            patch.object(publish, "auto_publish", return_value=(True, "offline")) as auto,
         ):
             self.assertEqual(run.build_weekly(self.monday, True), "ok")
             pending.assert_called_once_with("2026-11-01")
-            review.assert_called_once_with(self.monday, kind="weekly")
-            auto.assert_not_called()
+            review.assert_not_called()
+            auto.assert_called_once_with(self.monday, kind="weekly")
         draft = json.loads(publish.draft_path(self.monday, "weekly").read_text(encoding="utf-8"))
         self.assertEqual(draft["issues"], [])
-        self.assertFalse(draft["data"]["auto"])
+        self.assertTrue(draft["data"]["auto"])
         self.assertEqual(draft["data"]["start"], "2026-10-26")
         self.assertEqual(draft["data"]["end"], "2026-11-01")
         self.assertIn("#НеделяНаших", draft["text"])

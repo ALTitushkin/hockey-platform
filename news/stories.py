@@ -637,6 +637,18 @@ def process(now: datetime, fetch: Fetch, registry: dict, teams_ru: dict, wiki: C
             outcomes[s.eid] = "source_unavailable"
             log.append(f"инфоповод {s.slug}: текст не получен ({e})")
             continue
+        if s.kind in ("injury", "injury_minor") and not s.en and len(s.pids) == len(s.teams) == 1:
+            pid = next(iter(s.pids))
+            try:
+                player = fetch(f"{WEB}/player/{pid}/landing")
+                first = (player.get("firstName") or {}).get("default")
+                last = (player.get("lastName") or {}).get("default")
+                if (player.get("playerId") == pid and player.get("currentTeamAbbrev") in s.teams
+                        and isinstance(first, str) and isinstance(last, str)
+                        and re.match(rf"^{re.escape(first + ' ' + last)}\b", s.text.strip(), re.I)):
+                    s.en[pid] = f"{first} {last}"
+            except RuntimeError:
+                pass
         names = wiki(s.mentioned | s.pids, registry)
         packet = fact_packet.extract(s, names, teams_ru, TEAM_EN)
         equivalent = story_provenance.equivalent_draft(s, packet, publish.OUT, msk)
