@@ -434,13 +434,16 @@ def health_update(story, pid, club, record, teams, club_names, *, section_lead=N
             rf"(?:upper-body|lower-body|undisclosed) injury\.\s+The (?:forward|defenseman|goaltender))"
         )
     owner = re.escape(" ".join(filter(None, club_names[club])))
-    match_owner = rf"(?: for the {owner})" + ("?" if section_lead is not None else "")
+    absence_owner = owner
+    if section_lead is not None:
+        absence_owner = rf"(?:{owner}|{re.escape(club_names[club][1])})"
+    match_owner = rf"(?: for the {absence_owner})" + ("?" if section_lead is not None else "")
     weekday = "(?P<weekday>" + "|".join(WEEKDAYS) + ")"
     patterns = (
         ("surgery_announced", rf"{subject} will have surgery on his (?:right|left) shoulder, "
          rf"{owner} general manager [\w .'-]+ told traveling reporters following a "
          rf"\d+-\d+ (?:overtime )?(?:win|loss) (?:at|against) the [\w .'-]+ on {weekday}\."),
-        ("match_absence", rf"{absence_subject}\s+will not play{match_owner} against the "
+        ("match_absence", rf"{absence_subject}\s+will not play{match_owner} (?:against|at) the "
          rf"(?P<opponent>[\w .'-]+) on {weekday} "
          rf"\((?P<start>\d{{1,2}}(?::\d{{2}})? [ap]\.m\.) ET(?:;[^\n()]*)?\)"
          r"(?: because of an? (?:upper-body|lower-body|undisclosed) injury)?"

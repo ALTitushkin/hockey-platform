@@ -145,6 +145,27 @@ class StoryPipelineRegression(TestCase):
         self.send.assert_called_once()
         self.assertEqual(self.counts(), {"published": 1, "review": 1})
 
+    def test_hedman_away_game_publishes_once_before_start(self):
+        self.now = datetime(2026, 11, 28, 20, tzinfo=timezone.utc)
+        pid = 8475167
+        self.players = {str(pid): {"ru": "Виктор Хедман", "surname": "Хедман"}}
+        self.teams = {"TBL": "Тампа-Бэй"}
+        self.items = [self.item("hedman", "NHL Status Report: Hedman out for Lightning against Panthers", "TBL", pid)]
+        self.items[0]["summary"] = "Hedman will not play because of injury"
+        self.bodies = {"hedman": "## Tampa Bay Lightning\n\n" + self.linked("Victor Hedman", pid)
+                       + " will not play for the Lightning at the Florida Panthers "
+                       "on Saturday (6 p.m. ET; The Spot, SCRIPPS)."}
+        with TemporaryDirectory() as tmp, patch.object(publish, "OUT", Path(tmp)), \
+                patch.object(stories, "STATE", Path(tmp) / "state.json"):
+            self.advance(self.now + timedelta(hours=3))
+            self.send.assert_not_called()
+            self.assertEqual(reconcile_stories.reconcile(Path(tmp), self.now.date(),
+                                                         self.clock.return_value)["counts"], {"expired": 1})
+        self.advance(self.now)
+        self.advance(self.now + timedelta(minutes=15))
+        self.send.assert_called_once()
+        self.assertEqual(self.counts(), {"published": 1})
+
     def test_sasson_three_documents_produce_one_publication(self):
         self.now = datetime(2026, 11, 21, 1, tzinfo=timezone.utc)
         pid = 8484136

@@ -5,6 +5,20 @@ from news import editorial_lifecycle, fact_packet, shadow_extract, stories
 
 
 class HealthUpdateTests(TestCase):
+    def test_report_uses_club_nickname_and_away_game(self):
+        story = stories.Story(
+            "hedman", "hedman", "NHL Status Report: Hedman out for Lightning against Panthers", "",
+            datetime(2026, 11, 28, 20, tzinfo=timezone.utc), "injury_minor", set(), set(), True,
+            text="## Tampa Bay Lightning\n\nVictor Hedman will not play for the Lightning "
+                 "at the Florida Panthers on Saturday (6 p.m. ET; The Spot, SCRIPPS).",
+            en={8475167: "Victor Hedman"})
+        names = {"8475167": {"ru": "Виктор Хедман"}}
+        teams = {"TBL": "Тампа-Бэй"}
+        packet = fact_packet.extract(story, names, teams, stories.TEAM_EN)
+        self.assertIsNotNone(packet)
+        self.assertEqual(fact_packet.expires_at(packet), "2026-11-28T18:00:00-05:00")
+        self.assertEqual(fact_packet.verify(packet, fact_packet.snapshot(story), fact_packet.render(packet)), [])
+
     def test_two_linked_players_share_announced_range_without_injury_date(self):
         story = stories.Story(
             "pair", "pair", "NHL Status Report: Bjorkstrand, Smits out", "",
