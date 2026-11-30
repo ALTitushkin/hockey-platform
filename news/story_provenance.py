@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from news import event_registry, fact_packet
 
 
-def equivalent_draft(story, packet, out, msk):
+def equivalent_draft(story, packet, out, msk, *, fresh_source=False):
     """Reuse work for identical source or supported facts, including unresolved review."""
     today = date.fromisoformat(msk)
     source_hash = fact_packet.snapshot(story)["content_hash"]
@@ -61,6 +61,14 @@ def equivalent_draft(story, packet, out, msk):
                 same_facts = (revision and event_registry.complete(old)
                               and event_registry.revision_key(old) == event_registry.revision_key(revision))
                 if same_source or same_facts:
+                    # A newly fetched source revision can enter the normal
+                    # publication gates once its facts are verified. Preserve
+                    # the frozen task and any terminal editorial decision.
+                    if (fresh_source and packet and data.get("editorial_task")
+                            and frozen.get("content_hash") != source_hash
+                            and not (draft.get("published") or draft.get("event_receipts")
+                                     or draft.get("rejected") or draft.get("editorial_closed"))):
+                        continue
                     return path, draft
                 if same_editorial_item:
                     editorial_matches.append((source.get("fetched_at") or "", path, draft))

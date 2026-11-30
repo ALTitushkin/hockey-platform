@@ -651,7 +651,8 @@ def process(now: datetime, fetch: Fetch, registry: dict, teams_ru: dict, wiki: C
                 pass
         names = wiki(s.mentioned | s.pids, registry)
         packet = fact_packet.extract(s, names, teams_ru, TEAM_EN)
-        equivalent = story_provenance.equivalent_draft(s, packet, publish.OUT, msk)
+        equivalent = story_provenance.equivalent_draft(
+            s, packet, publish.OUT, msk, fresh_source=s.eid in refreshed)
         if equivalent:
             previous_path, previous = equivalent
             if _superseded(previous_path):

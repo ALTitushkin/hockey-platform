@@ -120,6 +120,21 @@ class Stabilization(unittest.TestCase):
             self.assertEqual(match[0], path)
             self.assertEqual(path.read_bytes(), before)
 
+    def test_refreshed_verified_revision_can_leave_open_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            path = out / "2026-11-08_story-review.json"
+            previous = {"data": {"slug": self.story.slug, "editorial_task": True,
+                                 "source_snapshot": fact_packet.snapshot(self.story)}}
+            path.write_text(json.dumps(previous), encoding="utf-8")
+            self.story.text += "\n\nUpdated background statistic."
+            args = (self.story, self.packet(), out, "2026-11-08")
+            self.assertIsNotNone(story_provenance.equivalent_draft(*args))
+            self.assertIsNone(story_provenance.equivalent_draft(*args, fresh_source=True))
+            previous["editorial_closed"] = True
+            path.write_text(json.dumps(previous), encoding="utf-8")
+            self.assertIsNotNone(story_provenance.equivalent_draft(*args, fresh_source=True))
+
     def test_incident08_verified_injury_reaches_auto_delivery_once(self):
         p = self.packet()
         self.assertIsNotNone(p)
