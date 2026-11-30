@@ -476,6 +476,9 @@ def health_update(story, pid, club, record, teams, club_names, *, section_lead=N
         ("surgery_announced", rf"{subject} will have surgery on his (?:right|left) shoulder, "
          rf"{owner} general manager [\w .'-]+ told traveling reporters following a "
          rf"\d+-\d+ (?:overtime )?(?:win|loss) (?:at|against) the [\w .'-]+ on {weekday}\."),
+        ("confirmed_absence", rf"{subject} (?:will be out|is out|will be sidelined)"
+         rf"(?: (?P<term>long[- ]term|indefinitely))? for the {absence_owner}, "
+         rf"coach [\w .'-]+ said(?: after practice| after the game| on)? {weekday}\."),
         ("match_absence", rf"{absence_subject}\s+will not play{match_owner} (?:against|at) the "
          rf"(?P<opponent>[\w .'-]+) on {weekday} "
          rf"\((?P<start>\d{{1,2}}(?::\d{{2}})? [ap]\.m\.) ET(?:;[^\n()]*)?\)"
@@ -486,7 +489,7 @@ def health_update(story, pid, club, record, teams, club_names, *, section_lead=N
          rf"was reevaluated by a specialist, coach [\w .'-]+ said {weekday}\."),
     )
     for kind, pattern in patterns:
-        if section_lead is not None and kind != "match_absence":
+        if section_lead is not None and kind not in ("match_absence", "confirmed_absence"):
             continue
         match = (re.match(pattern + r"(?=\s|,|$)", lead, re.I) if section_lead is not None
                  else re.fullmatch(pattern, lead, re.I))
@@ -498,6 +501,9 @@ def health_update(story, pid, club, record, teams, club_names, *, section_lead=N
         if abs(delta) > 1:
             return None
         fields = {key: value for key, value in match.groupdict().items() if key != "weekday" and value is not None}
+        if kind == "confirmed_absence":
+            term = fields.get("term", "").lower()
+            fields["term"] = "long_term" if term.startswith("long") else "unspecified"
         if "start" in fields:
             from datetime import datetime
             clock = fields.pop("start").lower().replace(".", "")
@@ -520,7 +526,7 @@ def health_update(story, pid, club, record, teams, club_names, *, section_lead=N
     return None
 
 
-HEALTH_UPDATES = {"surgery_announced", "match_absence", "recovery_estimate"}
+HEALTH_UPDATES = {"surgery_announced", "match_absence", "recovery_estimate", "confirmed_absence"}
 
 
 def extract(story, names: dict, teams: dict, club_names: dict | None = None) -> dict | None:
@@ -664,6 +670,10 @@ def render(packet: dict) -> str:
     if main["kind"] in HEALTH_UPDATES:
         actor = packet["actor_name"]
         club = packet["club_name"]
+        if main["kind"] == "confirmed_absence":
+            absence = "выбыл на длительный срок" if main["term"] == "long_term" else "выбыл на неопределённый срок"
+            return (f"{actor} {absence}\n\n"
+                    f"Тренер «{club}» сообщил об этом {day(main)}.")
         if main["kind"] == "surgery_announced":
             return f"{actor} перенесёт операцию на плече\n\n«{club}» сообщил об операции {day(main)}."
         if main["kind"] == "match_absence":
@@ -745,7 +755,8 @@ def revision(packet: dict) -> dict:
                 "phase": "completed", "facts": {key: main[key] for key in ("origin", "round", "year")},
                 "complete": True, "reasons": [], "references": []}
     if main["kind"] in HEALTH_UPDATES:
-        facts = {key: main[key] for key in ("modality", "opponent", "weeks", "region", "start_at") if key in main}
+        facts = {key: main[key] for key in ("modality", "opponent", "weeks", "region", "start_at", "term")
+                 if key in main}
         facts["action"] = main["kind"]
     elif signing:
         facts = {"years": main["years"]}
@@ -769,6 +780,7 @@ def revision(packet: dict) -> dict:
                       {"season_debut": "return", "expected_debut": "expected_return",
                        "activation": "activated", "injury_event": "injury",
                        "injury_duration": "injury", "recovery_estimate": "injury",
+                       "confirmed_absence": "unavailable",
                        "surgery_announced": "surgery", "match_absence": "unavailable",
                        "possible_trip_return": "expected_return"}.get(main["kind"], main["kind"])),
             "facts": facts,

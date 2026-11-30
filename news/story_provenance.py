@@ -40,20 +40,21 @@ def equivalent_draft(story, packet, out, msk):
                 same_source = (bool(data.get("fact_packet") or data.get("editorial_task"))
                                and data.get("slug") == story.slug
                                and data.get("source_snapshot", {}).get("content_hash") == source_hash)
-                # NHL Status Reports expose several independently selected lead items
-                # under one changing article body. Reuse an outstanding editorial task
-                # for the same exact headline/source instead of creating a new task on
-                # every feed refresh. Distinct headlines in the same report stay separate.
+                # Preserve roundup review reuse and extend it to standalone
+                # articles whose existing text is unchanged and only grows.
                 source = data.get("source_snapshot") or {}
                 old_event = data.get("source_event") or {}
                 same_editorial_item = (
                     packet is None
-                    and story.slug.startswith("nhl-status-report-")
                     and data.get("editorial_task")
                     and data.get("slug") == story.slug
                     and old_event.get("headline") == story.headline
                     and source.get("url") == story.link
-                    and story.text.split("\n\n", 1)[0] == source.get("text", "").split("\n\n", 1)[0]
+                    and (
+                        (story.slug.startswith("nhl-status-report-")
+                         and story.text.split("\n\n", 1)[0] == source.get("text", "").split("\n\n", 1)[0])
+                        or (bool(source.get("text")) and story.text.startswith(source["text"] + "\n\n"))
+                    )
                     and not (draft.get("published") or draft.get("rejected")
                              or draft.get("editorial_closed"))
                 )

@@ -10,6 +10,23 @@ from news import publish, reconcile_stories, stories
 
 
 class StoryPipelineRegression(TestCase):
+    def test_lindholm_long_term_without_numeric_duration(self):
+        self.now = datetime(2026, 11, 30, 18, 30, tzinfo=timezone.utc)
+        pid = 8477496
+        self.players = {str(pid): {"ru": "Элиас Линдхольм", "surname": "Линдхольм"}}
+        self.teams = {"BOS": "Бостон"}
+        self.items = [self.item("lindholm", "Elias Lindholm out ‘long term’ for Bruins with hand injury",
+                                "BOS", pid)]
+        self.bodies = {"lindholm": "**BOSTON --** " + self.linked("Elias Lindholm", pid)
+                       + " will be out long term for the Boston Bruins, coach Marco Sturm said after practice Monday."
+                       "\n\nThe center injured his hand on Sunday."}
+        self.advance(self.now)
+        self.bodies["lindholm"] += "\n\nThe Bruins recalled a forward."
+        self.advance(self.now + timedelta(minutes=15))
+        self.send.assert_called_once()
+        self.assertIn("выбыл на длительный срок", self.send.call_args.args[1])
+        self.assertEqual(self.counts(), {"published": 1})
+
     def test_duclair_duration_uses_only_headline_player_section(self):
         self.now = datetime(2026, 11, 30, 15, 24, tzinfo=timezone.utc)
         pid = 8477407
