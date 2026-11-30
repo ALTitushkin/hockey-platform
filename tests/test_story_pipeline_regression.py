@@ -10,6 +10,29 @@ from news import publish, reconcile_stories, stories
 
 
 class StoryPipelineRegression(TestCase):
+    def test_duclair_duration_uses_only_headline_player_section(self):
+        self.now = datetime(2026, 11, 30, 15, 24, tzinfo=timezone.utc)
+        pid = 8477407
+        self.players = {str(pid): {"ru": "Энтони Дюклер", "surname": "Дюклер"}}
+        self.items = [self.item("duclair", "NHL Status Report: Duclair out 4-6 weeks for Islanders",
+                                "NYI", pid)]
+        self.bodies = {"duclair": "Welcome to the NHL Status Report.\n\n## **New York Islanders**\n\n"
+                       + self.linked("Anthony Duclair", pid)
+                       + " was placed on injured reserve by the Islanders on Sunday and is out 4-6 weeks "
+                       "because of a lower-body injury, the team announced. "
+                       "The forward got tangled up during a puck battle Saturday.\n\n## Minnesota Wild\n\n"
+                       + self.linked("Quinn Hughes", 8480800)
+                       + " traveled with the Wild and could return during the road trip."}
+        self.advance(self.now)
+        self.advance(self.now + timedelta(minutes=15))
+        self.send.assert_called_once()
+        self.assertEqual(self.counts(), {"published": 1})
+        draft = json.loads(next(self.out.glob("*_story-*.json")).read_text(encoding="utf-8"))
+        claim, = draft["data"]["fact_packet"]["claims"]
+        self.assertEqual((claim["subject"], claim["club"], claim["date"]), (pid, "NYI", "2026-11-29"))
+        self.assertEqual((claim["duration_min"], claim["duration_max"]), (4, 6))
+        self.assertNotIn("Хьюз", self.send.call_args.args[1])
+
     def test_hughes_trip_return_keeps_uncertainty_and_expires(self):
         self.now = datetime(2026, 11, 29, 18, tzinfo=timezone.utc)
         pid = 8480800

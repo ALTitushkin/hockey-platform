@@ -162,18 +162,38 @@ def report_packet(story, names: dict, teams: dict, club_names: dict) -> dict | N
     # for this uniquely identified headline actor and club section. Later injury
     # history, stats and quotes must not leak into the new event.
     lead = text.split("\n\n")[0].strip()
-    club_heading = " ".join(filter(None, club_names[club]))
+    city, nickname = club_names[club]
+    if club in ("NYI", "NYR") and not city:
+        city = "New York"
+    club_heading = " ".join(filter(None, (city, nickname)))
     if heading.casefold() == club_heading.casefold():
         update = health_update(story, pid, club, names[str(pid)], teams, club_names, section_lead=lead)
         if update:
             return update
         player = re.escape(story.en[pid])
         nickname = re.escape(club_names[club][1])
+        duration = re.match(
+            rf"{player} was placed on injured reserve by the {nickname} on "
+            rf"({'|'.join(WEEKDAYS)}) and is out (\d{{1,2}})[-–](\d{{1,2}}) "
+            r"weeks because of a (upper|lower)-body injury, the team announced\.",
+            lead, re.I)
+        day = source_day(story)
+        if duration:
+            weekday, low, high, region = duration.groups()
+            delta = (day.weekday() - WEEKDAYS[weekday.lower()]) % 7
+            if delta <= 1 and 1 <= int(low) <= int(high) <= 52:
+                return {"version": 1, "source_hash": snapshot(story)["content_hash"],
+                        "actor_name": names[str(pid)]["ru"], "club_name": teams[club],
+                        "club_alias": list(club_names[club]),
+                        "claims": [{"subject": pid, "club": club, "kind": "injury_duration",
+                                    "modality": "confirmed", "date": (day - timedelta(days=delta)).isoformat(),
+                                    "published_date": day.isoformat(), "date_role": "injured_reserve",
+                                    "duration_min": int(low), "duration_max": int(high), "duration_unit": "week",
+                                    "region": region.lower(), "evidence": duration[0]}]}
         trip = re.match(
             rf"{player}\s+traveled with the {nickname} and could return from an undisclosed injury "
             rf"during their (?:two|three|four|five)-game road trip that begins at the [\w .'-]+ on "
             rf"({'|'.join(WEEKDAYS)}) \([^\n()]+ ET;[^\n()]+\)\.", lead, re.I)
-        day = source_day(story)
         if trip and (WEEKDAYS[trip[1].lower()] - day.weekday()) % 7 <= 1:
             return {"version": 1, "source_hash": snapshot(story)["content_hash"],
                     "actor_name": names[str(pid)]["ru"], "club_name": teams[club],
@@ -675,6 +695,9 @@ def render(packet: dict) -> str:
             return f"{n} {plural(n, ('день', 'дня', 'дней'))}"
         if len(claims) == 1:
             claim = claims[0]
+            if claim.get("date_role") == "injured_reserve":
+                return (f"{packet['actor_name']} выбыл на {duration_text(claim)}\n\n"
+                        f"«{packet['club_name']}» внёс игрока в список травмированных {day(claim)}.")
             if claim.get("date_role") == "announcement":
                 return (f"{packet['actor_name']} выбыл на {duration_text(claim)}\n\n"
                         f"«{packet['club_name']}» сообщил о сроке {day(claim)}.")
