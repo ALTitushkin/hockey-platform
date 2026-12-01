@@ -1,189 +1,262 @@
 #!/usr/bin/env bash
-# Деплой хоккей-бота на app-VPS. Вызывается из GitHub Actions и руками.
-# Healthcheck внутри скрипта, а не в workflow — чтобы ручной деплой был защищён так же.
-#
-# ⚠️ Всё тело — внутри main(), и это не стиль, а необходимость.
-# Скрипт делает `git pull`, который может переписать ЕГО ЖЕ файл во время работы.
-# Bash читает скрипт порциями по мере исполнения: если файл изменился под ним,
-# он продолжит с прежнего байтового смещения в уже другом тексте и выполнит мусор.
-# Пока deploy.sh не менялся, это не стреляло. Обёртка в функцию заставляет bash
-# разобрать тело целиком до первой команды, поэтому подмена файла безопасна.
+# Executed on the VPS by ci-ssh.sh. The same lock covers checkout, images and Compose.
 set -euo pipefail
 
-# Причина падения для лога деплоя — БЕЗ сырых логов контейнера.
-# Репозиторий публичный, значит и лог GitHub Actions виден всем. Трейсбек в логах
-# бота может нести фрагмент чужого сообщения или данные сетевого запроса, поэтому
-# наружу отдаём только свои строки бота (в них нет пользовательских данных) и
-# ИМЕНА классов исключений — без их текста. Полные логи — на сервере, см. подсказку.
-failure_reason() {
-    local logs own types
-    logs="$(docker compose logs --tail 200 --no-log-prefix bot 2>&1 || true)"
-    # Не конвейер с grep -q (см. грабля 3 ниже): grep без -q дочитывает вход до конца.
-    own="$(printf '%s\n' "$logs" | grep -E 'Не читается реестр|Нет токена|Бот запущен' | tail -n 3 || true)"
-    # Только имя класса в начале строки (последняя строка трейсбека) — текст после «:» отрезан.
-    # Имя вида «telegram.error.BadRequest:» / «KeyError:» — ASCII, с заглавной, без пробелов.
-    types="$(printf '%s\n' "$logs" | grep -oE '^([A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*:' \
-        | grep -v '^Traceback' | tr -d ':' | sort -u | tail -n 5 | paste -sd ' ' - || true)"
-    if [ -n "$own" ]; then printf 'Бот сообщил:\n%s\n' "$own"; fi
-    if [ -n "$types" ]; then echo "Типы исключений: $types"; fi
-    if [ -z "$own$types" ]; then echo "В логах бота нет ни своих строк, ни исключений"; fi
-    echo "Полные логи — на сервере: ssh deploy@<VPS> 'cd /opt/hockey-platform && docker compose logs --tail 100 bot'"
+fail() { echo "FAILED: $*" >&2; return 1; }
+
+valid_operation() {
+    local service=$1 selection=$2 image=$3 repo=$4
+    if [[ "$selection" == false && -z "$image" ]]; then return 0; fi
+    [[ "$selection" == true ]] || { fail "invalid selection for $service"; return 1; }
+    if [[ "$DEPLOY_MODE" == manual ]]; then
+        [[ "$image" =~ ^(previous|[0-9a-f]{40})$ ]]
+    else
+        [[ "$image" == "$repo@sha256:"* && "${image#"$repo@sha256:"}" =~ ^[0-9a-f]{64}$ ]]
+    fi || fail "invalid image for $service"
+}
+
+# Results are grouped by component. The ref records the highest successful forward
+# deploy, even when an operator temporarily switches the image by hand.
+prepare() {
+    local service=$1 repo=$2 tag=$3
+    local -n candidate=$4
+    [[ -n "$tag" ]] || return 0
+    local ref="refs/hockey-deploy/$service" last revision
+    if [[ "$DEPLOY_MODE" == forward ]]; then
+        last=$(git rev-parse --verify --quiet "$ref" || true)
+        if [[ -n "$last" && "$last" != "$DEPLOY_SHA" ]] &&
+            git merge-base --is-ancestor "$DEPLOY_SHA" "$last"; then
+            echo "SKIP: $service already deployed from newer revision $last"
+            superseded=true
+            return 0
+        fi
+        if [[ -n "$last" ]] && ! git merge-base --is-ancestor "$last" "$DEPLOY_SHA"; then
+            fail "$service history diverged"
+            return 1
+        fi
+    fi
+
+    if [[ "$tag" == previous ]]; then
+        candidate=$(docker image inspect -f '{{.Id}}' "$repo:previous" 2>/dev/null) ||
+            { fail "$service has no previous working image"; return 1; }
+        return 0
+    fi
+
+    if [[ -z "$registry_config" ]]; then
+        : "${GHCR_USER:?}" "${GHCR_TOKEN:?}"
+        registry_config=$(mktemp -d)
+        export DOCKER_CONFIG="$registry_config"
+        # A nonempty auth map makes Docker use this file instead of auto-selecting
+        # the user's OS credential helper.
+        printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$DOCKER_CONFIG/config.json"
+        printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+        unset GHCR_TOKEN
+    fi
+    local ref_image=$tag
+    if [[ "$DEPLOY_MODE" == manual ]]; then ref_image="$repo:$tag"; fi
+    docker pull -q "$ref_image" || { fail "cannot pull $service image"; return 1; }
+    revision=$(docker image inspect -f '{{with index .Config.Labels "org.opencontainers.image.revision"}}{{.}}{{end}}' "$ref_image")
+    if [[ "$DEPLOY_MODE" == forward && "$revision" != "$DEPLOY_SHA" ||
+          "$DEPLOY_MODE" == manual && -n "$revision" && "$revision" != "$tag" ]]; then
+        fail "$service image revision does not match"
+        return 1
+    fi
+    candidate=$(docker image inspect -f '{{.Id}}' "$ref_image")
+    # Keep one local staging tag for Compose and remove the pulled manifest reference
+    # after staging. GHCR retains the per-SHA artifact for explicit recovery.
+    docker tag "$candidate" "$repo:candidate"
+    docker image rm "$ref_image" >/dev/null 2>&1 || true
+}
+
+check_service() {
+    local name=$1 expected=$2 marker=$3 phase=${4:-startup}
+    local id image status restarts started logs
+    read -r id image status restarts started < <(docker inspect -f \
+        '{{.Id}} {{.Image}} {{.State.Status}}:{{.State.ExitCode}}:{{.State.OOMKilled}} {{.RestartCount}} {{.State.StartedAt}}' \
+        "$name" 2>/dev/null) || return 1
+    [[ "$image" == "$expected" && "$restarts" == 0 ]] || return 1
+    if [[ "$name" == hockey-shadow && "$status" == exited:0:false ]]; then
+        python3 -c 'import json,time; s=json.load(open("news-shadow-runtime/shadow_state.json")); assert s["status"] == "completed" and time.time() >= s["ends_at"]' \
+            >/dev/null 2>&1 || return 1
+    elif [[ "$status" != running:0:false ]]; then
+        return 1
+    fi
+    if [[ "$phase" == state ]]; then return 0; fi
+    logs=$(docker logs --since "$started" "$id" 2>&1) || return 1
+    [[ "$logs" == *"$marker"* ]]
+}
+
+check_target() {
+    local service=$1 repo=$2 image=$3 phase=${4:-startup} latest
+    latest=$(docker image inspect -f '{{.Id}}' "$repo:latest" 2>/dev/null) || return 1
+    [[ -n "$image" && "$latest" == "$image" ]] || return 1
+    if [[ "$service" == bot ]]; then
+        check_service hockey-bot "$image" 'Бот запущен' "$phase"
+        return
+    fi
+    if [[ -f news/.env ]]; then
+        check_service hockey-news "$image" 'новостник: сбор после' "$phase" || return 1
+    elif [[ $(docker inspect -f '{{.State.Running}}' hockey-news 2>/dev/null) == true ]]; then
+        return 1
+    fi
+    if [[ -f news-shadow-runtime/enabled ]]; then
+        check_service hockey-shadow "$image" 'shadow: started' "$phase" || return 1
+    fi
+}
+
+# The optional shadow runs on the same candidate as the news service.
+# Legacy rollback images predating the pilot may have no shadow module.
+apply_image() {
+    local service=$1 repo=$2 image=$3 allow_legacy=$4
+    docker tag "$image" "$repo:candidate" || return 1
+    if [[ "$service" == bot ]]; then
+        BOT_IMAGE="$repo:candidate" docker compose up -d --no-deps --no-build --pull never --force-recreate bot ||
+            return 1
+        sleep 8
+        check_service hockey-bot "$image" 'Бот запущен' || return 1
+        return 0
+    fi
+
+    if [[ -f news/.env ]]; then
+        mkdir -p news-runtime || return 1
+        NEWS_IMAGE="$repo:candidate" docker compose --profile news up -d --no-deps --no-build --pull never --force-recreate news ||
+            return 1
+        sleep 8
+        check_service hockey-news "$image" 'новостник: сбор после' || return 1
+    elif [[ $(docker inspect -f '{{.State.Running}}' hockey-news 2>/dev/null) == true ]]; then
+        docker stop hockey-news >/dev/null || return 1
+    else
+        echo "SKIP: news service disabled (news/.env missing)"
+    fi
+
+    if [[ -f news-shadow-runtime/enabled ]]; then
+        local probe=0
+        if [[ "$allow_legacy" == true ]]; then
+            docker run --rm --network none --memory 128m --memory-swap 128m --read-only "$image" \
+                python -c 'from importlib.util import find_spec; raise SystemExit(0 if find_spec("news.shadow_runner") else 3)' \
+                >/dev/null 2>&1 || probe=$?
+        fi
+        case "$probe" in
+            0)
+                NEWS_IMAGE="$repo:candidate" docker compose --profile source-shadow up -d --no-deps --no-build --pull never --force-recreate shadow ||
+                    return 1
+                sleep 3
+                check_service hockey-shadow "$image" 'shadow: started' || return 1
+                ;;
+            3)
+                docker compose --profile source-shadow stop shadow || return 1
+                echo "SKIP: shadow module absent from legacy news image"
+                ;;
+            *) return 1 ;;
+        esac
+    fi
+    # Recheck news after the optional shadow step as well.
+    if [[ -f news/.env ]]; then check_service hockey-news "$image" 'новостник: сбор после'; fi
+}
+
+deploy_component() {
+    local service=$1 repo=$2 tag=$3 image=$4
+    [[ -n "$image" ]] || return 0
+    # A forward ref is a history watermark. A manual operation can change
+    # the active image without moving the ref.
+    if [[ "$DEPLOY_MODE" == forward && $(git rev-parse --verify --quiet "refs/hockey-deploy/$service") == "$DEPLOY_SHA" ]] &&
+        check_target "$service" "$repo" "$image"; then
+        echo "SKIP: $service already running the target image at $DEPLOY_SHA"
+        return 0
+    fi
+    local old allow_legacy=false
+    old=$(docker image inspect -f '{{.Id}}' "$repo:latest" 2>/dev/null || true)
+    # First dictionary deploy migrates from the running, locally built hockey-bot.
+    if [[ -z "$old" && "$service" == bot ]]; then
+        old=$(docker inspect -f '{{if and .State.Running (eq .RestartCount 0)}}{{.Image}}{{end}}' hockey-bot 2>/dev/null || true)
+        if [[ -n "$old" ]]; then docker tag "$old" "$repo:latest"; fi
+    fi
+    if [[ "$DEPLOY_MODE" == manual ]]; then allow_legacy=true; fi
+    if ! apply_image "$service" "$repo" "$image" "$allow_legacy"; then
+        if [[ -n "$old" && "$old" != "$image" ]]; then
+            echo "Restoring last working $service image"
+            if ! apply_image "$service" "$repo" "$old" true; then
+                echo "FAILED: $service recovery also failed; inspect on the VPS" >&2
+            fi
+        fi
+        fail "$service failed startup or stability checks; inspect container logs on the VPS"
+        return 1
+    fi
+    if [[ -n "$old" && "$old" != "$image" ]]; then
+        if [[ "$tag" == previous ]]; then
+            docker tag "$old" "$repo:before-rollback"
+        else
+            docker tag "$old" "$repo:previous"
+        fi
+    fi
+    docker tag "$image" "$repo:latest"
+    if [[ "$tag" != previous ]]; then docker image rm "$repo:before-rollback" >/dev/null 2>&1 || true; fi
+    if [[ "$DEPLOY_MODE" == forward ]]; then git update-ref "refs/hockey-deploy/$service" "$DEPLOY_SHA"; fi
+    echo "OK: $service image $image"
+}
+
+cleanup() {
+    if [[ -n "$bot_candidate" ]]; then docker image rm "$bot_repo:candidate" >/dev/null 2>&1 || true; fi
+    if [[ -n "$news_candidate" ]]; then docker image rm "$news_repo:candidate" >/dev/null 2>&1 || true; fi
+    if [[ -n "$registry_config" ]]; then
+        rm -f -- "$registry_config/config.json"
+        rmdir -- "$registry_config"
+    fi
 }
 
 main() {
-    cd /opt/hockey-platform
-
-    if [ -n "${DEPLOY_SHA:-}" ]; then
-        [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "FAILED: invalid deploy SHA"; return 1; }
-        [ "$(git rev-parse HEAD)" = "$DEPLOY_SHA" ] || { echo "FAILED: checkout differs from image SHA"; return 1; }
-        echo "==> immutable checkout verified"
-    else
-        echo "==> manual git pull"
-        git pull --ff-only origin main
-    fi
-
-    echo "==> сборка и запуск"
-    # Запоминаем контейнер ДО запуска: по смене id понятно, пересоздавался он или нет.
-    # Без этого healthcheck ниже врёт — см. комментарий к нему.
-    local before_id after_id state restarts
-    before_id="$(docker compose ps -q bot 2>/dev/null || true)"
-    docker compose up -d --build
-    after_id="$(docker compose ps -q bot 2>/dev/null || true)"
-
-    echo "==> healthcheck"
-    sleep 8
-    # Грабля 1: процесс стартует и тихо выходит — статус контейнера это не ловит.
-    # Поэтому при рестарте требуем свежую строку запуска в логах.
-    #
-    # Грабля 2 (30.08.2026): деплой, не меняющий образ, контейнер НЕ пересоздаёт.
-    # Dockerfile кладёт внутрь только bot/ и data/, а *.md и deploy/ исключены
-    # .dockerignore — значит пуш в deploy/** или .github/** даёт идентичный образ.
-    # Прежняя версия искала "Бот запущен" за последние 60 секунд безусловно и красила
-    # такой деплой в красный при живом боте. Теперь ветвимся по факту пересоздания.
-    if [ -z "$after_id" ]; then
-        echo "FAILED: контейнер bot не запущен"
-        docker compose ps
+    : "${DEPLOY_SHA:?}" "${DEPLOY_MODE:?}" "${SELECT_BOT:?}" "${SELECT_NEWS:?}"
+    [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ && "$DEPLOY_MODE" =~ ^(forward|manual)$ ]] ||
+        { fail "invalid checkout or deployment mode"; return 1; }
+    if [[ "$SELECT_BOT" == "$SELECT_NEWS" ]] &&
+        [[ "$DEPLOY_MODE" == manual || "$SELECT_BOT" != true ]]; then
+        fail "invalid number of selected services"
         return 1
     fi
+    valid_operation bot "$SELECT_BOT" "${BOT_TAG:-}" "$bot_repo"
+    valid_operation news "$SELECT_NEWS" "${NEWS_TAG:-}" "$news_repo"
 
-    state="$(docker inspect -f '{{.State.Status}}' "$after_id")"
-    restarts="$(docker inspect -f '{{.RestartCount}}' "$after_id")"
+    cd "${HOCKEY_DEPLOY_ROOT:-/opt/hockey-platform}"
+    exec 9>"$(git rev-parse --git-path hockey-deploy.lock)"
+    flock -x -w 900 9 || { fail "timed out waiting for deployment lock"; return 1; }
+    git diff --quiet && git diff --cached --quiet || { fail "checkout has tracked edits"; return 1; }
+    git fetch --no-tags origin refs/heads/main
+    local head tip checkout
+    head=$(git rev-parse HEAD)
+    tip=$(git rev-parse FETCH_HEAD)
+    git merge-base --is-ancestor "$DEPLOY_SHA" "$tip" ||
+        { fail "requested revision is not on origin/main"; return 1; }
+    git merge-base --is-ancestor "$head" "$tip" ||
+        { fail "VPS checkout is not on origin/main"; return 1; }
+    checkout=$head
+    if git merge-base --is-ancestor "$head" "$DEPLOY_SHA"; then checkout=$DEPLOY_SHA; fi
 
-    if [ "$before_id" != "$after_id" ]; then
-        # Контейнер пересоздан — обязана появиться свежая строка запуска.
-        #
-        # Грабля 3 (30.08.2026): здесь стояло `docker compose logs ... | grep -q`.
-        # При `set -o pipefail` это ломается ровно тогда, когда всё хорошо:
-        # `grep -q` выходит по первому совпадению и закрывает канал, `docker compose
-        # logs` получает SIGPIPE и падает с ненулевым кодом, pipefail берёт его как
-        # статус конвейера. То есть проверка проваливалась ИМЕННО ПОТОМУ, что строка
-        # нашлась. Тот же класс, что молчаливое падение из-за `head` в конвейере
-        # (разбор переезда VPN, 22.08). Лечение — не строить конвейер: забираем
-        # вывод в переменную и сопоставляем с образцом средствами самого bash.
-        local fresh_logs
-        fresh_logs="$(docker compose logs --since 60s bot 2>&1 || true)"
-        if [[ "$fresh_logs" == *"Бот запущен"* ]]; then
-            echo "OK: бот перезапущен с новым образом"
-        else
-            echo "FAILED: контейнер пересоздан, но строки запуска в логах нет"
-            failure_reason
-            return 1
-        fi
-    else
-        # Образ не изменился, контейнер тот же. Проверяем, что он жив и не в цикле
-        # рестартов — «не перезапускался» не должно означать «не проверяли».
-        if [ "$state" = "running" ]; then
-            echo "OK: образ не изменился, контейнер работает (status=$state, restarts=$restarts)"
-        else
-            echo "FAILED: контейнер не в состоянии running (status=$state, restarts=$restarts)"
-            failure_reason
-            return 1
-        fi
+    prepare bot "$bot_repo" "${BOT_TAG:-}" bot_candidate
+    prepare news "$news_repo" "${NEWS_TAG:-}" news_candidate
+    if [[ -n "$bot_candidate$news_candidate" && "$head" != "$checkout" ]]; then
+        git switch --no-overwrite-ignore --detach "$checkout"
     fi
-
-    deploy_news
-    deploy_shadow
-
-    echo "==> чистка старых образов"
-    docker image prune -f >/dev/null
-}
-
-# Новостник (профиль news). Образ НЕ собираем: CI положил его в GHCR, тег приходит в NEWS_TAG.
-# Выключатель — файл news/.env на сервере: нет файла — сервис не поднимаем, запущенный гасим.
-# Теги на сервере: latest (работает) + previous (точка отката). NEWS_TAG=previous — откат без сети.
-deploy_news() {
-    local img=ghcr.io/altitushkin/hockey-news
-    if [ ! -f news/.env ]; then
-        if [ -n "$(docker compose --profile news ps -q news 2>/dev/null || true)" ]; then
-            echo "==> новостник: news/.env нет — останавливаю"
-            docker compose --profile news stop news
-        else
-            echo "==> новостник: выключен (нет news/.env)"
-        fi
-        return 0
-    fi
-    if [ -z "${NEWS_TAG:-}" ]; then
-        echo "==> новостник: тег образа не передан (ручной запуск без NEWS_TAG) — не трогаю"
-        return 0
-    fi
-
-    if [ "$NEWS_TAG" = "previous" ]; then
-        echo "==> новостник: откат на previous"
-        docker image inspect "$img:previous" >/dev/null 2>&1 || { echo "FAILED: образа previous нет"; return 1; }
-        docker image inspect "$img:latest" >/dev/null 2>&1 && docker tag "$img:latest" "$img:before-rollback"
-        docker tag "$img:previous" "$img:latest"
-    else
-        echo "==> новостник: образ $NEWS_TAG"
-        # Сначала тянем новый образ: не скачался — работающий контейнер не тронут.
-        docker pull -q "$img:$NEWS_TAG" || { echo "FAILED: не скачался $img:$NEWS_TAG"; return 1; }
-        local cur new
-        cur="$(docker image inspect -f '{{.Id}}' "$img:latest" 2>/dev/null || true)"
-        new="$(docker image inspect -f '{{.Id}}' "$img:$NEWS_TAG")"
-        if [ -n "$cur" ] && [ "$cur" != "$new" ]; then docker tag "$img:latest" "$img:previous"; fi
-        docker tag "$img:$NEWS_TAG" "$img:latest"
-        docker rmi "$img:$NEWS_TAG" >/dev/null 2>&1 || true   # тег-SHA не храним: есть latest/previous
-    fi
-
-    mkdir -p news-runtime
-    docker compose --profile news up -d --no-build --force-recreate news
-    sleep 8
-    local logs
-    logs="$(docker compose --profile news logs --since 60s news 2>&1 || true)"
-    if [[ "$logs" == *"новостник: сбор после"* ]]; then
-        echo "OK: новостник запущен"
-        [ "$NEWS_TAG" = "previous" ] || docker rmi "$img:before-rollback" >/dev/null 2>&1 || true
-    else
-        echo "FAILED: новостник не стартовал. Логи — на сервере: docker compose --profile news logs --tail 50 news"
-        echo "Откат: Actions → CI/CD bot → Run workflow → news_image=previous"
-        return 1
+    deploy_component bot "$bot_repo" "${BOT_TAG:-}" "$bot_candidate"
+    deploy_component news "$news_repo" "${NEWS_TAG:-}" "$news_candidate"
+    if [[ "$DEPLOY_MODE" == forward && "$superseded" == false ]]; then
+        # Finish all log reads before taking fresh runtime snapshots.
+        local phase
+        for phase in startup state; do
+            if [[ "$SELECT_BOT" == true ]]; then
+                check_target bot "$bot_repo" "$bot_candidate" "$phase" ||
+                    { fail "dictionary target image is not healthy"; return 1; }
+            fi
+            if [[ "$SELECT_NEWS" == true ]]; then
+                check_target news "$news_repo" "$news_candidate" "$phase" ||
+                    { fail "news target image is not healthy"; return 1; }
+            fi
+        done
+        echo RELEASE_APPLIED
     fi
 }
 
-deploy_shadow() {
-    # Опциональный пилот включается один раз владельцем; файлы состояния остаются на хосте.
-    [ -f news-shadow-runtime/enabled ] || return 0
-    local img=ghcr.io/altitushkin/hockey-news:latest
-    # Старый образ при штатном откате может не содержать пилот: останавливаем только его.
-    if ! docker run --rm --network none --memory 128m --memory-swap 128m --read-only \
-        "$img" python -c 'import news.shadow_runner' >/dev/null 2>&1; then
-        docker compose --profile source-shadow stop shadow
-        echo "==> теневой пилот: модуль отсутствует в образе, остановлен"
-        return 0
-    fi
-    docker compose --profile source-shadow up -d --no-build --force-recreate shadow
-    sleep 3
-    local state
-    state="$(docker inspect -f '{{.State.Status}}:{{.State.ExitCode}}' hockey-shadow)"
-    # По окончании семидневного срока штатный exit0 сохраняется и после следующего релиза.
-    if [ "$state" = "exited:0" ]; then
-        python3 -c 'import json,time; s=json.load(open("news-shadow-runtime/shadow_state.json")); assert s["status"] == "completed" and time.time() >= s["ends_at"]'
-    fi
-    if [ "$state" = "running:0" ] || [ "$state" = "exited:0" ]; then
-        echo "OK: теневой пилот $state"
-    else
-        echo "FAILED: теневой пилот $state"
-        return 1
-    fi
-}
-
+bot_repo=ghcr.io/altitushkin/hockey-bot
+news_repo=ghcr.io/altitushkin/hockey-news
+bot_candidate= news_candidate= registry_config= superseded=false
+trap cleanup EXIT
 main "$@"

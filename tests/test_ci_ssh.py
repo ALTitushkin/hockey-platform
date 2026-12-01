@@ -36,13 +36,16 @@ class NativeSSH(unittest.TestCase):
             '    UserKnownHostsFile=*) cp "${1#*=}" "$CAPTURE/known";;\n'
             '  esac\n'
             '  shift\n'
-            'done\nexit "$FAKE_EXIT"\n', encoding="utf-8", newline="\n")
+            'done\nprintf "%s\\n" "$FAKE_OUTPUT"\nexit "$FAKE_EXIT"\n', encoding="utf-8", newline="\n")
         fake.chmod(0o755)
-        values = {"DEPLOY_SHA": "synthetic sha with spaces", "NEWS_TAG": "tag;echo injected",
+        values = {"DEPLOY_SHA": "synthetic sha with spaces", "DEPLOY_MODE": "manual",
+                  "SELECT_BOT": "false", "SELECT_NEWS": "true", "BOT_TAG": "",
+                  "NEWS_TAG": "tag;echo injected",
                   "GHCR_USER": "synthetic'user", "GHCR_TOKEN": "fake $(touch INJECTED) `echo unsafe`\nsecond line"}
         env = {**os.environ, **values, "VPS_HOST": "example.invalid", "VPS_USER": "synthetic",
                "VPS_SSH_KEY": "SYNTHETIC KEY\nsecond line", "VPS_HOST_KEY": "ssh-ed25519 SYNTHETIC",
                "CAPTURE": capture.as_posix(), "TMPDIR": scratch.as_posix(), "FAKE_EXIT": str(ssh_exit),
+               "FAKE_OUTPUT": "OK: synthetic\nRELEASE_APPLIED", "GITHUB_OUTPUT": (root / "output").as_posix(),
                "FAKE_BIN": binaries.as_posix(), "WRAPPER": (self.root / "deploy" / "ci-ssh.sh").as_posix()}
         bootstrap = ('if command -v cygpath >/dev/null; then FAKE_BIN=$(cygpath -u "$FAKE_BIN"); fi; '
                      'export PATH="$FAKE_BIN:$PATH"; '
@@ -64,19 +67,22 @@ class NativeSSH(unittest.TestCase):
         for secret in (values["GHCR_TOKEN"], env["VPS_SSH_KEY"]):
             self.assertNotIn(secret, result.stdout.decode(errors="replace"))
             self.assertNotIn(secret, result.stderr.decode(errors="replace"))
-        exports = "\n".join(payload.splitlines()[:4])
+        exports = "\n".join(payload.splitlines()[:len(values)])
         # Evaluate only the exported assignments, never the remote deploy commands.
-        probe = exports + '\nprintf "%s\\0" "$DEPLOY_SHA" "$NEWS_TAG" "$GHCR_USER" "$GHCR_TOKEN"\n'
+        probe = exports + '\nprintf "%s\\0" ' + " ".join(f'"${name}"' for name in values) + "\n"
         decoded = subprocess.run([self.bash, "-c", probe], cwd=root, env=env,
                                  capture_output=True, timeout=10, check=True)
         self.assertEqual(decoded.stdout.decode().rstrip("\0").split("\0"), list(values.values()))
         self.assertFalse((root / "INJECTED").exists(), "export quoting executed token content")
-        self.assertIn("git -C /opt/hockey-platform diff --quiet", payload)
-        self.assertIn("git -C /opt/hockey-platform diff --cached --quiet", payload)
-        self.assertIn('git -C /opt/hockey-platform switch --detach "$DEPLOY_SHA"', payload)
+        self.assertTrue(payload.endswith((self.root / "deploy" / "deploy.sh").read_text(encoding="utf-8")))
+        self.assertIn('flock -x -w 900 9', payload)
+        self.assertIn("git diff --quiet && git diff --cached --quiet", payload)
         self.assertIn("--password-stdin", payload)
-        self.assertIn("docker logout ghcr.io", payload)
-        self.assertIn('NEWS_TAG="$NEWS_TAG" bash /opt/hockey-platform/deploy/deploy.sh', payload)
+        self.assertIn('export DOCKER_CONFIG="$registry_config"', payload)
+        if ssh_exit == 0:
+            self.assertEqual((root / "output").read_text(), "applied=true\n")
+        else:
+            self.assertFalse((root / "output").exists())
 
     def test_exports_are_quoted_host_verified_and_temporary_credentials_cleaned(self):
         self.run_wrapper(0)

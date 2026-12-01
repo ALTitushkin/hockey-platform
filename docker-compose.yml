@@ -6,8 +6,8 @@
 # на личном сервере остановлен и disabled (см. deploy/README.md).
 services:
   bot:
-    build: .
-    image: hockey-bot:latest
+    image: ${BOT_IMAGE:-ghcr.io/altitushkin/hockey-bot:latest}
+    pull_policy: never
     container_name: hockey-bot
     restart: unless-stopped
 
@@ -41,7 +41,7 @@ services:
   # Отдельный семидневный RSS-пилот: нет Telegram/LLM-секретов и основных черновиков.
   shadow:
     profiles: ["source-shadow"]
-    image: ghcr.io/altitushkin/hockey-news:latest
+    image: ${NEWS_IMAGE:-ghcr.io/altitushkin/hockey-news:latest}
     pull_policy: never
     container_name: hockey-shadow
     command: ["python", "-m", "news.shadow_runner", "serve"]
@@ -72,12 +72,11 @@ services:
 
   # Новостник «Культура хоккея» (news/). Профиль news: обычный `docker compose up` его не трогает,
   # поднимает deploy.sh, только если на сервере есть news/.env (выключатель — см. deploy/README.md).
-  # Образ НЕ собирается на сервере: CI кладёт его в GHCR, deploy.sh тянет по SHA и ставит тег latest;
-  # прошлый получает тег previous — откат без сборки (workflow_dispatch, news_image=previous).
+  # CI публикует образ в GHCR, deploy.sh сохраняет локальные latest и previous.
   # Тоже ровно ОДИН инстанс: свой токен NEWS_BOT_TOKEN, второй getUpdates → 409.
   news:
     profiles: ["news"]
-    image: ghcr.io/altitushkin/hockey-news:latest
+    image: ${NEWS_IMAGE:-ghcr.io/altitushkin/hockey-news:latest}
     pull_policy: never
     container_name: hockey-news
     restart: unless-stopped
