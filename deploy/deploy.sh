@@ -44,28 +44,61 @@ prepare() {
 
     if [[ -z "$registry_config" ]]; then
         : "${GHCR_USER:?}" "${GHCR_TOKEN:?}"
-        registry_config=$(mktemp -d)
+        registry_config=$(mktemp -d) || return 1
         export DOCKER_CONFIG="$registry_config"
         # A nonempty auth map makes Docker use this file instead of auto-selecting
         # the user's OS credential helper.
-        printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$DOCKER_CONFIG/config.json"
-        printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+        printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$DOCKER_CONFIG/config.json" || return 1
+        printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null || return 1
         unset GHCR_TOKEN
     fi
     local ref_image=$tag
     if [[ "$DEPLOY_MODE" == manual ]]; then ref_image="$repo:$tag"; fi
     docker pull -q "$ref_image" || { fail "cannot pull $service image"; return 1; }
-    revision=$(docker image inspect -f '{{with index .Config.Labels "org.opencontainers.image.revision"}}{{.}}{{end}}' "$ref_image")
+    revision=$(docker image inspect -f '{{with index .Config.Labels "org.opencontainers.image.revision"}}{{.}}{{end}}' "$ref_image") || return 1
     if [[ "$DEPLOY_MODE" == forward && "$revision" != "$DEPLOY_SHA" ||
           "$DEPLOY_MODE" == manual && -n "$revision" && "$revision" != "$tag" ]]; then
         fail "$service image revision does not match"
         return 1
     fi
-    candidate=$(docker image inspect -f '{{.Id}}' "$ref_image")
-    # Keep one local staging tag for Compose and remove the pulled manifest reference
-    # after staging. GHCR retains the per-SHA artifact for explicit recovery.
-    docker tag "$candidate" "$repo:candidate"
-    docker image rm "$ref_image" >/dev/null 2>&1 || true
+    local inspected_id
+    inspected_id=$(docker image inspect -f '{{.Id}}' "$ref_image") || return 1
+    tag_exit=0
+    docker tag "$ref_image" "$repo:candidate" || { tag_exit=$?; return 1; }
+    candidate=$inspected_id
+    # A digest removal on the containerd store also untags aliases in this repo.
+    # Explicit recovery pulls by SHA tag, which can be removed independently.
+    if [[ "$DEPLOY_MODE" == manual ]]; then
+        docker image rm "$ref_image" >/dev/null 2>&1 || true
+    fi
+}
+
+report_failure() {
+    local service=$1 repo=$2 stage=$3 tag_exit=$4 name=${5:-hockey-$1} marker=${6:-}
+    local candidate id image status restarts started logs marker_result=not-run
+    candidate=$(docker image inspect -f '{{.Id}}' "$repo:candidate" 2>/dev/null) || candidate=unavailable
+    if read -r id image status restarts started < <(docker inspect -f \
+        '{{.Id}} {{.Image}} {{.State.Status}}:{{.State.ExitCode}}:{{.State.OOMKilled}} {{.RestartCount}} {{.State.StartedAt}}' \
+        "$name" 2>/dev/null); then
+        if [[ "$stage" == startup || "$stage" == final-startup ]]; then
+            if logs=$(docker logs --since "$started" "$id" 2>&1); then
+                marker_result=missing
+                if [[ "$logs" == *"$marker"* ]]; then marker_result=found; fi
+            else
+                marker_result=unavailable
+            fi
+        fi
+    elif [[ "$stage" == startup || "$stage" == final-startup ]]; then
+        marker_result=unavailable
+    fi
+    printf 'DEPLOY_DIAGNOSTIC service=%s stage=%s tag_exit=%s candidate_id=%s container=%s container_image=%s state_exit_oom=%s restarts=%s startup_marker=%s\n' \
+        "$service" "$stage" "$tag_exit" "${candidate:-unavailable}" "$name" "${image:-unavailable}" \
+        "${status:-unavailable}" "${restarts:-unavailable}" "$marker_result" >&2
+}
+
+prepare_component() {
+    local tag_exit=not-run
+    prepare "$@" || { report_failure "$1" "$2" prepare "$tag_exit"; return 1; }
 }
 
 check_service() {
@@ -88,19 +121,37 @@ check_service() {
 
 check_target() {
     local service=$1 repo=$2 image=$3 phase=${4:-startup} latest
+    local default_name default_marker
+    local -n target_name=${5:-default_name} target_marker=${6:-default_marker}
+    target_name=hockey-$service
+    if [[ "$service" == bot ]]; then
+        target_marker='Бот запущен'
+    else
+        target_marker='новостник: сбор после'
+    fi
     latest=$(docker image inspect -f '{{.Id}}' "$repo:latest" 2>/dev/null) || return 1
     [[ -n "$image" && "$latest" == "$image" ]] || return 1
     if [[ "$service" == bot ]]; then
-        check_service hockey-bot "$image" 'Бот запущен' "$phase"
+        check_service "$target_name" "$image" "$target_marker" "$phase"
         return
     fi
     if [[ -f news/.env ]]; then
-        check_service hockey-news "$image" 'новостник: сбор после' "$phase" || return 1
+        check_service "$target_name" "$image" "$target_marker" "$phase" || return 1
     elif [[ $(docker inspect -f '{{.State.Running}}' hockey-news 2>/dev/null) == true ]]; then
         return 1
     fi
     if [[ -f news-shadow-runtime/enabled ]]; then
-        check_service hockey-shadow "$image" 'shadow: started' "$phase" || return 1
+        target_name=hockey-shadow target_marker='shadow: started'
+        check_service "$target_name" "$image" "$target_marker" "$phase" || return 1
+    fi
+}
+
+check_final_target() {
+    local service=$1 repo=$2 image=$3 phase=$4 label=$5 name marker
+    if ! check_target "$service" "$repo" "$image" "$phase" name marker; then
+        report_failure "$service" "$repo" "final-$phase" not-run "$name" "$marker"
+        fail "$label target image is not healthy"
+        return 1
     fi
 }
 
@@ -108,12 +159,17 @@ check_target() {
 # Legacy rollback images predating the pilot may have no shadow module.
 apply_image() {
     local service=$1 repo=$2 image=$3 allow_legacy=$4
-    docker tag "$image" "$repo:candidate" || return 1
+    stage=apply-tag
+    tag_exit=0
+    docker tag "$image" "$repo:candidate" || { tag_exit=$?; return 1; }
+    stage=compose
+    name=hockey-$service
     if [[ "$service" == bot ]]; then
         BOT_IMAGE="$repo:candidate" docker compose up -d --no-deps --no-build --pull never --force-recreate bot ||
             return 1
         sleep 8
-        check_service hockey-bot "$image" 'Бот запущен' || return 1
+        stage=startup marker='Бот запущен'
+        check_service "$name" "$image" "$marker" || return 1
         return 0
     fi
 
@@ -122,7 +178,8 @@ apply_image() {
         NEWS_IMAGE="$repo:candidate" docker compose --profile news up -d --no-deps --no-build --pull never --force-recreate news ||
             return 1
         sleep 8
-        check_service hockey-news "$image" 'новостник: сбор после' || return 1
+        stage=startup marker='новостник: сбор после'
+        check_service "$name" "$image" "$marker" || return 1
     elif [[ $(docker inspect -f '{{.State.Running}}' hockey-news 2>/dev/null) == true ]]; then
         docker stop hockey-news >/dev/null || return 1
     else
@@ -130,6 +187,7 @@ apply_image() {
     fi
 
     if [[ -f news-shadow-runtime/enabled ]]; then
+        stage=shadow-probe name=hockey-shadow
         local probe=0
         if [[ "$allow_legacy" == true ]]; then
             docker run --rm --network none --memory 128m --memory-swap 128m --read-only "$image" \
@@ -138,12 +196,15 @@ apply_image() {
         fi
         case "$probe" in
             0)
+                stage=compose
                 NEWS_IMAGE="$repo:candidate" docker compose --profile source-shadow up -d --no-deps --no-build --pull never --force-recreate shadow ||
                     return 1
                 sleep 3
-                check_service hockey-shadow "$image" 'shadow: started' || return 1
+                stage=startup marker='shadow: started'
+                check_service "$name" "$image" "$marker" || return 1
                 ;;
             3)
+                stage=compose
                 docker compose --profile source-shadow stop shadow || return 1
                 echo "SKIP: shadow module absent from legacy news image"
                 ;;
@@ -151,7 +212,10 @@ apply_image() {
         esac
     fi
     # Recheck news after the optional shadow step as well.
-    if [[ -f news/.env ]]; then check_service hockey-news "$image" 'новостник: сбор после'; fi
+    if [[ -f news/.env ]]; then
+        stage=startup name=hockey-news marker='новостник: сбор после'
+        check_service "$name" "$image" "$marker"
+    fi
 }
 
 deploy_component() {
@@ -164,7 +228,7 @@ deploy_component() {
         echo "SKIP: $service already running the target image at $DEPLOY_SHA"
         return 0
     fi
-    local old allow_legacy=false
+    local old allow_legacy=false stage tag_exit=not-run name=hockey-$service marker=
     old=$(docker image inspect -f '{{.Id}}' "$repo:latest" 2>/dev/null || true)
     # First dictionary deploy migrates from the running, locally built hockey-bot.
     if [[ -z "$old" && "$service" == bot ]]; then
@@ -173,8 +237,9 @@ deploy_component() {
     fi
     if [[ "$DEPLOY_MODE" == manual ]]; then allow_legacy=true; fi
     if ! apply_image "$service" "$repo" "$image" "$allow_legacy"; then
+        report_failure "$service" "$repo" "$stage" "$tag_exit" "$name" "$marker"
         if [[ -n "$old" && "$old" != "$image" ]]; then
-            echo "Restoring last working $service image"
+            echo "Restoring last working $service image" >&2
             if ! apply_image "$service" "$repo" "$old" true; then
                 echo "FAILED: $service recovery also failed; inspect on the VPS" >&2
             fi
@@ -231,8 +296,8 @@ main() {
     checkout=$head
     if git merge-base --is-ancestor "$head" "$DEPLOY_SHA"; then checkout=$DEPLOY_SHA; fi
 
-    prepare bot "$bot_repo" "${BOT_TAG:-}" bot_candidate
-    prepare news "$news_repo" "${NEWS_TAG:-}" news_candidate
+    prepare_component bot "$bot_repo" "${BOT_TAG:-}" bot_candidate
+    prepare_component news "$news_repo" "${NEWS_TAG:-}" news_candidate
     if [[ -n "$bot_candidate$news_candidate" && "$head" != "$checkout" ]]; then
         git switch --no-overwrite-ignore --detach "$checkout"
     fi
@@ -243,12 +308,10 @@ main() {
         local phase
         for phase in startup state; do
             if [[ "$SELECT_BOT" == true ]]; then
-                check_target bot "$bot_repo" "$bot_candidate" "$phase" ||
-                    { fail "dictionary target image is not healthy"; return 1; }
+                check_final_target bot "$bot_repo" "$bot_candidate" "$phase" dictionary || return 1
             fi
             if [[ "$SELECT_NEWS" == true ]]; then
-                check_target news "$news_repo" "$news_candidate" "$phase" ||
-                    { fail "news target image is not healthy"; return 1; }
+                check_final_target news "$news_repo" "$news_candidate" "$phase" news || return 1
             fi
         done
         echo RELEASE_APPLIED

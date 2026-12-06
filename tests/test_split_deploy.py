@@ -51,6 +51,8 @@ def fake_docker(args):
             case ["image", "rm", ref]:
                 tags.pop(ref, None)
             case ["tag", source, target]:
+                if images[lookup(source)].get("tag_error"):
+                    return 42
                 tags[target] = lookup(source)
                 assert tags[target]
             case ["compose", *options, "up", "-d", "--no-deps", "--no-build",
@@ -59,6 +61,8 @@ def fake_docker(args):
                                    "shadow": ["--profile", "source-shadow"]}[service]
                 image = lookup(os.environ["BOT_IMAGE" if service == "bot" else "NEWS_IMAGE"])
                 assert image
+                if images[image].get("compose_error"):
+                    return 43
                 if os.environ.get("SIM_HOLD") and image == os.environ["SIM_HOLD"]:
                     signal = path.with_suffix(".inside")
                     signal.touch()
@@ -247,12 +251,12 @@ class DeploySimulation(unittest.TestCase):
             source "$SIM_SCRIPT"
         '''
         return subprocess.Popen([BASH, "-c", bootstrap], env=env, cwd=self.vps,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def finish(self, process, expected=0):
         with process:
             try:
-                stdout, stderr = process.communicate(timeout=40)
+                stdout, _ = process.communicate(timeout=40)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()
@@ -261,7 +265,7 @@ class DeploySimulation(unittest.TestCase):
         if process.returncode != expected:
             trace = self.read_state()["trace"][-8:]
             self.fail(f"Exit {process.returncode}, expected {expected}\n{output}"
-                      f"{stderr.decode('utf-8', errors='replace')}\nLast Docker calls: {trace}")
+                      f"\nLast Docker calls: {trace}")
         return output
 
     def deploy(self, sha, expected=0, **kwargs):
@@ -357,9 +361,30 @@ class DeploySimulation(unittest.TestCase):
         before_news = self.snapshot("news")
         self.deploy(first, bot=good)
         before = self.snapshot("bot")
-        self.assertNotIn("RELEASE_APPLIED", self.deploy(second, bot=good, expected=1))
+        invalid = self.deploy(second, bot=good, expected=1)
+        self.assertIn("stage=prepare tag_exit=not-run", invalid)
+        self.assertNotIn("RELEASE_APPLIED", invalid)
         self.assertEqual(self.snapshot("bot"), before)
-        self.assertNotIn("RELEASE_APPLIED", self.deploy(second, bot=bad, expected=1))
+        for error, diagnostic in (
+            ("tag_error", "stage=prepare tag_exit=42"),
+            ("compose_error", "stage=compose tag_exit=0 candidate_id=bot-bad"),
+            ("omit_marker", "stage=startup tag_exit=0 candidate_id=bot-bad "
+             "container=hockey-bot container_image=bot-bad state_exit_oom=exited:1:false "
+             "restarts=0 startup_marker=missing"),
+        ):
+            with self.subTest(error=error):
+                state = self.read_state()
+                state["images"]["bot-bad"][error] = True
+                self.write_state(state)
+                output = self.deploy(second, bot=bad, expected=1)
+                self.assertIn(diagnostic, output)
+                self.assertNotIn("RELEASE_APPLIED", output)
+                if error != "tag_error":
+                    self.assertLess(output.index(diagnostic), output.index("Restoring last working"))
+                self.assert_image("bot", "bot-good")
+                state = self.read_state()
+                del state["images"]["bot-bad"][error]
+                self.write_state(state)
         self.assert_image("bot", "bot-good")
         self.assertEqual(self.snapshot("news"), before_news)
         self.assertEqual(self.read_state()["tags"][f"{BOT}:previous"], "old-bot")

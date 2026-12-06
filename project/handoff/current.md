@@ -1,4 +1,38 @@
-# Раздельный выкат ботов — локальная сдача 01.12.2026
+# Диагностика отказа выката — 03.12.2026
+
+После возврата QA финальные проверки выводят `stage=final-startup` или `stage=final-state` для контейнера, на котором обнаружен отказ. На финальной фазе состояния диагностика не читает логи, поэтому `startup_marker=not-run`. При отказе код остаётся 1 и `RELEASE_APPLIED` не печатается. Порядок автовосстановления при отказе применения образа сохранён.
+
+При ошибке подготовки, Compose или проверки старта `deploy/deploy.sh` печатает `DEPLOY_DIAGNOSTIC` в stderr. SSH передаёт stderr в журнал Actions. Для сбоя запуска строка выходит до автовосстановления. Наблюдение снимается с контейнера, существующего на момент отказа. При ошибке Compose это может быть предыдущий контейнер. Значение `not-run` означает, что операция ещё не выполнялась в этой стадии. `unavailable` означает, что Docker не вернул данные. Из логов приложения выводится только результат поиска стартовой строки.
+
+Пример с синтетическими ID из регрессии:
+
+```text
+DEPLOY_DIAGNOSTIC service=bot stage=startup tag_exit=0 candidate_id=bot-bad container=hockey-bot container_image=bot-bad state_exit_oom=exited:1:false restarts=0 startup_marker=missing
+Restoring last working bot image
+```
+
+Прошли все 12 тестов `test_split_deploy.py`, включая ошибки подготовки, тега, Compose и запуска, штатный выкат и откат. Прошли Ruff, `bash -n` и `git diff --check`. Проверки этой доработки выполнены локально с Docker-дублёром.
+
+## Исправление подготовки образов — 03.12.2026
+
+Кандидат для отдельного QA находится в `hockey-deploy-image-fix` на ветке `fix/deploy-image-identity`, локальный diff поверх `04f90e90f08f8a69fc3d829e8d2af6bc8f3d70f0`.
+
+Docker Engine 29.4.3 с containerd и Compose v5.1.3 воспроизвели `No such image`. После pull OCI index по digest прежний `image rm repo@digest` снял и `:candidate`. Повторный `docker tag` по ID упал. При сохранении ссылки Compose стартовал, `.Image` совпал с `.Id` и digest индекса, а `.ImageManifestDescriptor.Digest` указывал на отдельный манифест платформы. Локальная ошибка произошла до запуска кандидата. Точное состояние тегов и контейнера во время отказа стартовой проверки на VPS этой регрессией не установлено.
+
+Для повторения на отдельном Docker Engine запустить `registry:2` с портом `127.0.0.1:5187:5000`. Собрать и загрузить по новому локальному тегу образ из `alpine:3.22` с меткой `org.opencontainers.image.revision=04f90e90f08f8a69fc3d829e8d2af6bc8f3d70f0` через `docker build --platform linux/amd64 --provenance=true --push`, узнать digest из `RepoDigests` и удалить тег сборки. Из корня worktree выполнить:
+
+```bash
+git show 04f90e9:deploy/deploy.sh > baseline-deploy.tmp
+bash tests/docker-deploy-image-identity.sh "$ref" baseline-deploy.tmp
+bash tests/docker-deploy-image-identity.sh "$ref"
+rm baseline-deploy.tmp
+```
+
+`ref` — `localhost:5187/<тестовый репозиторий>@sha256:<digest>`. Исходник вернул 1 с `No such image`. Исправление вернуло 0 после запуска, проверки логов, состояния и отклонения чужого ID. После прямого выката digest-ссылка сохраняется локально. Отдельный QA проверяет кандидат перед штатным релизом через GitHub Actions.
+
+Прошли 335 тестов `unittest discover -s tests -q`, Ruff, проверка синтаксиса обоих скриптов и `git diff --check`.
+
+## Раздельный выкат ботов — локальная сдача 01.12.2026
 
 Рабочая копия `Projects/.worktrees/hockey-split-deploy`, ветка `ci/split-bot-deploy`, базовый HEAD `f4426a2e852582a8340015a338c84d22a3137274`. Кандидат — локальный diff поверх этого HEAD. Коммитов и выката не было. [ТЗ](../../../hockey-product-cycle-pilot/project/planning/split-bot-deploy.md) ведётся в соседней рабочей копии.
 
