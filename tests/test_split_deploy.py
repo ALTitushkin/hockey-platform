@@ -181,6 +181,21 @@ class DeploySimulation(unittest.TestCase):
         docker = binaries / "docker"
         docker.write_text('#!/usr/bin/env bash\nexec "$SIM_PYTHON" "$SIM_TEST" "$@"\n', newline="\n")
         docker.chmod(0o755)
+        timeout = binaries / "timeout"
+        timeout.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$1\" == --version ]]; then\n"
+            "  printf 'timeout (GNU coreutils) test\\n'\n"
+            "  if [[ \"${SIM_TIMEOUT_VERSION_NOISY:-false}\" == true ]]; then\n"
+            "    dd if=/dev/zero bs=1M count=1 2>/dev/null | tr '\\0' x\n"
+            "    exit $?\n"
+            "  fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "exec \"$REAL_TIMEOUT_BIN\" \"$@\"\n",
+            newline="\n",
+        )
+        timeout.chmod(0o755)
         self.env = {
             **os.environ,
             "SIM_STATE": self.state.as_posix(), "SIM_TEST": Path(__file__).as_posix(),
@@ -237,6 +252,8 @@ class DeploySimulation(unittest.TestCase):
             "BOT_TAG": bot, "NEWS_TAG": news, "SIM_WAIT_SIGNAL": wait_signal,
         }
         bootstrap = '''
+            REAL_TIMEOUT_BIN=$(command -v timeout) || exit 99
+            export REAL_TIMEOUT_BIN
             if command -v cygpath >/dev/null; then
                 SIM_BIN=$(cygpath -u "$SIM_BIN")
             fi
@@ -413,6 +430,26 @@ class DeploySimulation(unittest.TestCase):
         shadow_logs = [call for call in self.read_state()["trace"]
                        if call[:2] == ["logs", "--since"] and call[-1] == shadow_id]
         self.assertEqual(len(shadow_logs), 4)  # three startup probes and one final health check
+
+    def test_timeout_preflight_handles_noisy_test_shim_with_pipefail(self):
+        rev = self.commit("news/run.py", "news")
+        image = self.publish("news", rev, "news-noisy-timeout-version")
+        self.env["SIM_TIMEOUT_VERSION_NOISY"] = "true"
+        legacy_probe = subprocess.run(
+            [BASH, "-c", '''
+                if command -v cygpath >/dev/null; then SIM_BIN=$(cygpath -u "$SIM_BIN"); fi
+                export PATH="$SIM_BIN:$PATH"
+                set -o pipefail
+                timeout --version 2>/dev/null | grep -q 'GNU coreutils'
+            '''], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.assertNotEqual(legacy_probe.returncode, 0)
+
+        output = self.deploy(rev, news=image)
+
+        self.assertIn("RELEASE_APPLIED", output)
+        self.assert_image("news", "news-noisy-timeout-version")
+        self.assert_image("shadow", "news-noisy-timeout-version")
 
     def test_shadow_startup_timeout_reports_failure_and_rolls_back(self):
         rev = self.commit("news/run.py", "news")

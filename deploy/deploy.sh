@@ -317,6 +317,7 @@ cleanup() {
 }
 
 main() {
+    local timeout_version
     : "${DEPLOY_SHA:?}" "${DEPLOY_MODE:?}" "${SELECT_BOT:?}" "${SELECT_NEWS:?}"
     [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ && "$DEPLOY_MODE" =~ ^(forward|manual)$ ]] ||
         { fail "invalid checkout or deployment mode"; return 1; }
@@ -329,10 +330,12 @@ main() {
     valid_operation news "$SELECT_NEWS" "${NEWS_TAG:-}" "$news_repo"
 
     cd "${HOCKEY_DEPLOY_ROOT:-/opt/hockey-platform}"
-    if [[ "$SELECT_NEWS" == true && -f news-shadow-runtime/enabled ]] &&
-        ! timeout --version 2>/dev/null | grep -q 'GNU coreutils'; then
-        fail "GNU coreutils timeout is required for shadow readiness checks"
-        return 1
+    if [[ "$SELECT_NEWS" == true && -f news-shadow-runtime/enabled ]]; then
+        timeout_version=$(timeout --version 2>/dev/null) || timeout_version=
+        if [[ "$timeout_version" != *"GNU coreutils"* ]]; then
+            fail "GNU coreutils timeout is required for shadow readiness checks"
+            return 1
+        fi
     fi
     exec 9>"$(git rev-parse --git-path hockey-deploy.lock)"
     flock -x -w 900 9 || { fail "timed out waiting for deployment lock"; return 1; }
