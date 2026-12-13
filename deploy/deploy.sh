@@ -75,13 +75,26 @@ prepare() {
 
 report_failure() {
     local service=$1 repo=$2 stage=$3 tag_exit=$4 name=${5:-hockey-$1} marker=${6:-}
-    local candidate id image status restarts started logs marker_result=not-run
+    local candidate id image status restarts started logs log_status marker_result=not-run
     candidate=$(docker image inspect -f '{{.Id}}' "$repo:candidate" 2>/dev/null) || candidate=unavailable
     if read -r id image status restarts started < <(docker inspect -f \
         '{{.Id}} {{.Image}} {{.State.Status}}:{{.State.ExitCode}}:{{.State.OOMKilled}} {{.RestartCount}} {{.State.StartedAt}}' \
         "$name" 2>/dev/null); then
         if [[ "$stage" == startup || "$stage" == final-startup ]]; then
-            if logs=$(docker logs --since "$started" "$id" 2>&1); then
+            if [[ "$name" == hockey-shadow ]]; then
+                if read_startup_logs_before 2 "$started" "$id"; then
+                    log_status=0
+                else
+                    log_status=$?
+                fi
+            else
+                if logs=$(docker logs --since "$started" "$id" 2>&1); then
+                    log_status=0
+                else
+                    log_status=$?
+                fi
+            fi
+            if [[ "$log_status" == 0 ]]; then
                 marker_result=missing
                 if [[ "$logs" == *"$marker"* ]]; then marker_result=found; fi
             else
@@ -101,22 +114,57 @@ prepare_component() {
     prepare "$@" || { report_failure "$1" "$2" prepare "$tag_exit"; return 1; }
 }
 
+read_startup_logs_before() {
+    local seconds=$1 started=$2 id=$3 deadline status
+    deadline=$((SECONDS + seconds))
+    if [[ $(type -t docker) == function ]]; then
+        export -f docker
+        if logs=$(timeout --signal=TERM --kill-after=1s "${seconds}s" \
+            bash -c 'docker logs --since "$1" "$2"' _ "$started" "$id" 2>&1); then
+            status=0
+        else
+            status=$?
+        fi
+    elif logs=$(timeout --signal=TERM --kill-after=1s "${seconds}s" \
+        docker logs --since "$started" "$id" 2>&1); then
+        status=0
+    else
+        status=$?
+    fi
+    (( status == 0 && SECONDS < deadline ))
+}
+
 check_service() {
     local name=$1 expected=$2 marker=$3 phase=${4:-startup}
-    local id image status restarts started logs
-    read -r id image status restarts started < <(docker inspect -f \
-        '{{.Id}} {{.Image}} {{.State.Status}}:{{.State.ExitCode}}:{{.State.OOMKilled}} {{.RestartCount}} {{.State.StartedAt}}' \
-        "$name" 2>/dev/null) || return 1
-    [[ "$image" == "$expected" && "$restarts" == 0 ]] || return 1
-    if [[ "$name" == hockey-shadow && "$status" == exited:0:false ]]; then
-        python3 -c 'import json,time; s=json.load(open("news-shadow-runtime/shadow_state.json")); assert s["status"] == "completed" and time.time() >= s["ends_at"]' \
-            >/dev/null 2>&1 || return 1
-    elif [[ "$status" != running:0:false ]]; then
-        return 1
-    fi
-    if [[ "$phase" == state ]]; then return 0; fi
-    logs=$(docker logs --since "$started" "$id" 2>&1) || return 1
-    [[ "$logs" == *"$marker"* ]]
+    local id image status restarts started logs timeout=${5:-0} deadline remaining
+    deadline=$((SECONDS + timeout))
+    while :; do
+        read -r id image status restarts started < <(docker inspect -f \
+            '{{.Id}} {{.Image}} {{.State.Status}}:{{.State.ExitCode}}:{{.State.OOMKilled}} {{.RestartCount}} {{.State.StartedAt}}' \
+            "$name" 2>/dev/null) || return 1
+        [[ "$image" == "$expected" && "$restarts" == 0 ]] || return 1
+        if [[ "$name" == hockey-shadow && "$status" == exited:0:false ]]; then
+            python3 -c 'import json,time; s=json.load(open("news-shadow-runtime/shadow_state.json")); assert s["status"] == "completed" and time.time() >= s["ends_at"]' \
+                >/dev/null 2>&1 || return 1
+        elif [[ "$status" != running:0:false ]]; then
+            return 1
+        fi
+        if [[ "$phase" == state ]]; then return 0; fi
+        if [[ "$name" == hockey-shadow && "$phase" == startup && "$timeout" -gt 0 ]]; then
+            remaining=$((deadline - SECONDS))
+            (( remaining > 0 )) || return 1
+            read_startup_logs_before "$remaining" "$started" "$id" || return 1
+            (( SECONDS < deadline )) || return 1
+        else
+            logs=$(docker logs --since "$started" "$id" 2>&1) || return 1
+        fi
+        [[ "$logs" == *"$marker"* ]] && return 0
+        # Only the optional shadow gets a bounded startup grace period. A stopped,
+        # restarted, wrong-image, or otherwise unhealthy container still fails now.
+        [[ "$name" == hockey-shadow && "$phase" == startup && "$status" == running:0:false ]] || return 1
+        (( SECONDS < deadline )) || return 1
+        sleep 1
+    done
 }
 
 check_target() {
@@ -199,9 +247,8 @@ apply_image() {
                 stage=compose
                 NEWS_IMAGE="$repo:candidate" docker compose --profile source-shadow up -d --no-deps --no-build --pull never --force-recreate shadow ||
                     return 1
-                sleep 3
                 stage=startup marker='shadow: started'
-                check_service "$name" "$image" "$marker" || return 1
+                check_service "$name" "$image" "$marker" startup 10 || return 1
                 ;;
             3)
                 stage=compose
@@ -282,6 +329,11 @@ main() {
     valid_operation news "$SELECT_NEWS" "${NEWS_TAG:-}" "$news_repo"
 
     cd "${HOCKEY_DEPLOY_ROOT:-/opt/hockey-platform}"
+    if [[ "$SELECT_NEWS" == true && -f news-shadow-runtime/enabled ]] &&
+        ! timeout --version 2>/dev/null | grep -q 'GNU coreutils'; then
+        fail "GNU coreutils timeout is required for shadow readiness checks"
+        return 1
+    fi
     exec 9>"$(git rev-parse --git-path hockey-deploy.lock)"
     flock -x -w 900 9 || { fail "timed out waiting for deployment lock"; return 1; }
     git diff --quiet && git diff --cached --quiet || { fail "checkout has tracked edits"; return 1; }

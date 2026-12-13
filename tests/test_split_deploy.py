@@ -74,7 +74,7 @@ def fake_docker(args):
                     "id": f"container-{state['serial']}", "image": image,
                     "start": f"start-{state['serial']}",
                     "status": images[image].get("status", "running:0:false"),
-                    "restarts": images[image].get("restarts", 0),
+                    "restarts": images[image].get("restarts", 0), "log_checks": 0,
                 }
                 if stopped := images[image].get("stop_container"):
                     containers[stopped]["status"] = "exited:1:false"
@@ -97,9 +97,18 @@ def fake_docker(args):
             case ["logs", "--since", start, container_id]:
                 name, c = next((name, c) for name, c in containers.items() if c["id"] == container_id)
                 assert start == c["start"]
-                if not images[c["image"]].get("omit_marker"):
+                c["log_checks"] += 1
+                image = images[c["image"]]
+                slow_log_seconds = image.get("slow_log_seconds_for", {}).get(name, 0)
+                if slow_log_seconds:
+                    path.write_text(json.dumps(state), encoding="utf-8")
+                    time.sleep(slow_log_seconds)
+                marker_after = image.get("marker_after_checks_for", {}).get(name, 1)
+                delayed = c["log_checks"] < marker_after
+                omitted = image.get("omit_marker") or image.get("omit_marker_for") == name
+                if not omitted and not delayed:
                     print(MARKERS[name])
-                stop_on_final_logs = images[c["image"]].get("stop_container_on_final_logs")
+                stop_on_final_logs = image.get("stop_container_on_final_logs")
                 repo = SERVICE_REPO[name.removeprefix("hockey-")]
                 if stop_on_final_logs and tags.get(f"{repo}:latest") == c["image"]:
                     containers[stop_on_final_logs]["status"] = "exited:1:false"
@@ -247,7 +256,7 @@ class DeploySimulation(unittest.TestCase):
                 done
                 trap 'cleanup; rmdir .git/simulation.lock' EXIT
             }
-            sleep() { :; }
+            sleep() { if [[ "$1" == 1 ]]; then ((SECONDS += 1)); fi; }
             source "$SIM_SCRIPT"
         '''
         return subprocess.Popen([BASH, "-c", bootstrap], env=env, cwd=self.vps,
@@ -389,6 +398,50 @@ class DeploySimulation(unittest.TestCase):
         self.assertEqual(self.snapshot("news"), before_news)
         self.assertEqual(self.read_state()["tags"][f"{BOT}:previous"], "old-bot")
         self.assertEqual(self.git(self.vps, "rev-parse", "refs/hockey-deploy/bot"), first)
+
+    def test_shadow_startup_waits_for_late_marker(self):
+        rev = self.commit("news/run.py", "news")
+        image = self.publish("news", rev, "news-late-shadow-marker",
+                              marker_after_checks_for={"hockey-shadow": 3})
+
+        output = self.deploy(rev, news=image)
+
+        self.assertIn("RELEASE_APPLIED", output)
+        self.assert_image("news", "news-late-shadow-marker")
+        self.assert_image("shadow", "news-late-shadow-marker")
+        shadow_id = self.read_state()["containers"]["hockey-shadow"]["id"]
+        shadow_logs = [call for call in self.read_state()["trace"]
+                       if call[:2] == ["logs", "--since"] and call[-1] == shadow_id]
+        self.assertEqual(len(shadow_logs), 4)  # three startup probes and one final health check
+
+    def test_shadow_startup_timeout_reports_failure_and_rolls_back(self):
+        rev = self.commit("news/run.py", "news")
+        image = self.publish("news", rev, "news-shadow-marker-timeout", omit_marker_for="hockey-shadow")
+
+        output = self.deploy(rev, news=image, expected=1)
+
+        self.assertIn("stage=startup", output)
+        self.assertIn("container=hockey-shadow", output)
+        self.assertIn("startup_marker=missing", output)
+        self.assertNotIn("RELEASE_APPLIED", output)
+        self.assertIn("Restoring last working news image", output)
+        self.assert_image("news", "old-news")
+        self.assert_image("shadow", "old-news")
+
+    def test_shadow_slow_logs_do_not_block_diagnostics_or_rollback(self):
+        rev = self.commit("news/run.py", "news")
+        image = self.publish("news", rev, "news-shadow-slow-logs",
+                             omit_marker_for="hockey-shadow",
+                             slow_log_seconds_for={"hockey-shadow": 30})
+
+        output = self.deploy(rev, news=image, expected=1)
+
+        self.assertIn("container=hockey-shadow", output)
+        self.assertIn("startup_marker=unavailable", output)
+        self.assertNotIn("RELEASE_APPLIED", output)
+        self.assertIn("Restoring last working news image", output)
+        self.assert_image("news", "old-news")
+        self.assert_image("shadow", "old-news")
 
     def test_manual_news_with_shadow_disabled_and_legacy_rollback(self):
         rev = self.commit("news/run.py", "news")
