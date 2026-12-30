@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timezone
 
-from news import match_facts, stories
+from news import digest, guard, match_facts, stories
 from news.nhl import GameReport, GoalieLine
 
 
@@ -12,6 +12,20 @@ class MatchFactsTests(unittest.TestCase):
         text = match_facts.night_lead([game], {"1": {"surname": "Тарасов"}},
                                       {"FLA": "Флорида", "DET": "Детройт"})
         self.assertEqual(text, "Тарасов отразил 23 из 26 бросков. Детройт — Флорида 5:3.")
+
+    def test_goalie_evidence_reaches_guard_in_both_caption_sizes(self):
+        game = GameReport(42, "FLA", "DET", 3, 5, "REG", goalies=[GoalieLine(1, "DET", 23, 26, "W")])
+        players = {"1": {"surname": "Тарасов", "ru": "Даниил Тарасов", "status": "confirmed"}}
+        teams = {"FLA": "Флорида", "DET": "Детройт"}
+        lead = match_facts.night_intro([game], players, teams)
+        for compact in (True, False):
+            text, facts = digest.render_caption([game], players, teams, "2026-12-05", lead=lead,
+                                                with_teams=not compact)
+            self.assertIn("23 из 26", text)
+            self.assertEqual(guard.check(text, facts, players, teams, publish=True), [])
+            self.assertTrue(guard.check(text.replace("23 из 26", "99 из 26"), facts, players, teams))
+        text, facts = digest.render_caption([game], players, teams, "2026-12-05", lead=lead.text)
+        self.assertTrue(guard.check(text, facts, players, teams))
 
     def test_contradictory_goalie_decision_cannot_make_a_winner(self):
         game = GameReport(1, "FLA", "DET", 5, 3, "REG", goalies=[GoalieLine(1, "DET", 23, 26, "W")])

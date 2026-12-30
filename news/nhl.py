@@ -51,7 +51,7 @@ def fetch_json(url: str, retries: int = 3, timeout: int = 20) -> dict:
             last = e
             if attempt + 1 < retries:
                 time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"НХЛ API не ответил: {url}: {last}")
+    raise RuntimeError(f"НХЛ API не ответил: {url}: {last}") from last
 
 
 @dataclass

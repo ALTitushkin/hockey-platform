@@ -5,9 +5,10 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from datetime import date, timedelta
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 
-from news import nhl
+from news import box_summaries, nhl
 from news.competition import Scope, from_data
 from news.digest import MONTHS, plural, save_pct
 
@@ -53,9 +54,23 @@ def collect(monday: str, players: dict, fetch: Callable[[str], dict] = nhl.fetch
                        "cayenneExp": f'seasonId={scope.edition} and gameTypeId={scope.profile.game_type} '
                        f'and gameDate>="{start}" and gameDate<="{end}"'})
     result = {"start": start, "end": end, "sources": [], "skaters": [], "goalies": [], "scope": scope.data()}
+    sources = []
+    summaries = {}
+    try:
+        for kind in ("skater", "goalie"):
+            url = f"{nhl.STATS}/{kind}/summary?{query}"
+            summaries[kind] = summary_rows(url, kind, fetch)
+            sources.append(url)
+    except RuntimeError as error:
+        # The NHL stats service can reject a whole report shape (HTTP 400).
+        # Never combine one summary with individual games from a different snapshot.
+        cause = error.__cause__
+        if not isinstance(cause, HTTPError) or cause.code != 400:
+            raise
+        summaries, sources = box_summaries.fetch_week(start, scope, fetch)
+    result["sources"] = sources
     for kind, key in (("skater", "skaters"), ("goalie", "goalies")):
-        url = f"{nhl.STATS}/{kind}/summary?{query}"
-        rows = summary_rows(url, kind, fetch)
+        rows = summaries[kind]
         seen = set()
         for row in rows:
             pid = row.get("playerId")
@@ -82,7 +97,6 @@ def collect(monday: str, players: dict, fetch: Callable[[str], dict] = nhl.fetch
             if not players[str(pid)].get("ru") or not players[str(pid)].get("surname"):
                 raise RuntimeError(f"Недельная статистика: нет русского имени для NHL ID {pid}")
             result[key].append({"pid": pid, **{f: row[f] for f in fields}})
-        result["sources"].append(url)
     return result
 
 

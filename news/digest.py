@@ -6,6 +6,7 @@
 """
 
 from collections import Counter
+from dataclasses import dataclass
 
 from news.nhl import GameReport
 
@@ -121,8 +122,16 @@ def icon(text: str) -> str:
     return next((e for key, e in ICONS if key in text), "⭐")
 
 
+@dataclass(frozen=True)
+class GoalieLead:
+    text: str
+    pid: int
+    saves: int
+    shots: int
+
+
 def render_caption(reports: list[GameReport], players: dict, teams: dict, msk_date: str,
-                   highlights: list | None = None, lead: str | None = None,
+                   highlights: list | None = None, lead: str | GoalieLead | None = None,
                    with_teams: bool = True, rubric_headline: bool = False) -> tuple[str, dict]:
     """Подпись к карточке: как у больших спортивных каналов — заголовок-новость, абзац, блоки через
     пустую строку, одна метка на строку, подпись рубрики в конце. Счёт и очки — на картинке,
@@ -149,7 +158,11 @@ def render_caption(reports: list[GameReport], players: dict, teams: dict, msk_da
         rest = others + rest[1:]
     else:
         blocks.append(f"🌙 <b>Ночь наших · {d} {MONTHS[m - 1]}</b>")
-    if lead:
+    if isinstance(lead, GoalieLead):
+        facts["pids"].add(lead.pid)
+        facts["numbers"].update((lead.saves, lead.shots))
+        blocks.append(lead.text)
+    elif lead:
         blocks.append(lead)
     if rest:
         lines = ["⭐ <b>Ещё главное</b>"]

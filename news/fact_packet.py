@@ -529,6 +529,46 @@ def health_update(story, pid, club, record, teams, club_names, *, section_lead=N
 HEALTH_UPDATES = {"surgery_announced", "match_absence", "recovery_estimate", "confirmed_absence"}
 
 
+def signing_terms(story, english, owner):
+    # A corrected or withdrawn announcement is never sufficient for automatic delivery.
+    if re.search(r"\b(?:void(?:ed)?|rescinded|terminated|correction|retracted|amended|cancell?ed|rejected|"
+                 r"withdrawn|invalid(?:ated)?|overturned|did not sign|never signed|not (?:yet )?(?:approved|valid)|"
+                 r"torn up|fell through|disapproved|was not signed)\b",
+                 story.headline + "\n" + story.text, re.I):
+        return None
+    # Parse only the complete lead. A decimal amount must not split the sentence.
+    lead = re.split(r"(?<=[.!?])\s+|\n\s*\n", story.text.strip())[0]
+    term = r"(?P<term>one|two|three|four|five|six|seven|eight)[- ]year"
+    player = re.escape(english)
+    notice = re.fullmatch(
+        rf"(?:The\s+)?{owner}\s+announced\s+today\s+that\s+"
+        rf"(?:forward\s+|defenseman\s+|goaltender\s+)?{player}\s+has signed\s+a\s+"
+        rf"{term}\s+(?P<rookie>entry-level\s+)?contract\.?", lead, re.I)
+    if notice:
+        stamp = story.date.date()
+        phase = "entry_level" if notice["rookie"] else "standard"
+    else:
+        if (not story.date.tzinfo or not source_timezone(story) or not story.link.startswith("https://")
+                or not english.strip() or len(english.split()) < 2):
+            return None
+        notice = re.fullmatch(
+            rf"{player}\s+signed a {term}(?:, \$\d+(?:\.\d+)? million)? contract with the "
+            rf"{owner} on (?P<weekday>{'|'.join(WEEKDAYS)})\.", lead, re.I)
+        if not notice:
+            return None
+        published = source_day(story)
+        offset = (published.weekday() - WEEKDAYS[notice["weekday"].lower()]) % 7
+        if offset > 1:
+            return None
+        stamp = published - timedelta(days=offset)
+        phase = "standard"
+    years = "one two three four five six seven eight".split().index(notice["term"].lower()) + 1
+    claim = {"date": stamp.isoformat(), "years": years, "phase": phase, "evidence": lead}
+    if "weekday" in notice.re.groupindex:
+        claim["date_basis"] = "action_weekday"
+    return claim
+
+
 def extract(story, names: dict, teams: dict, club_names: dict | None = None) -> dict | None:
     """One actor/club and explicit action wording only; multiple health events remain review."""
     if story.kind == "trade":
@@ -577,6 +617,8 @@ def extract(story, names: dict, teams: dict, club_names: dict | None = None) -> 
                      sentence, re.I) for sentence in subject_sentences):
         return None
     city, nickname = club_names[club]
+    if story.kind == "signing" and club in ("NYI", "NYR") and not city:
+        city = "New York"
     owner = re.escape(" ".join(part for part in (city, nickname) if part))
     if story.kind == "return":
         lead = story.text.strip().split("\n\n")[0]
@@ -593,18 +635,12 @@ def extract(story, names: dict, teams: dict, club_names: dict | None = None) -> 
                     "actor_name": record["ru"], "club_name": teams[club],
                     "club_alias": list(club_names[club])}
     if story.kind == "signing":
-        lead = re.split(r"(?<=[.!?])\s+|\n\s*\n", story.text.strip())[0]
-        contract = re.fullmatch(r"(?:The\s+)?" + owner + r"\s+announced\s+today\s+that\s+"
-                               r"(?:forward\s+|defenseman\s+|goaltender\s+)?" + re.escape(english) +
-                               r"\s+has signed\s+a\s+(one|two|three|four|five|six|seven|eight)[- ]year\s+"
-                               r"(entry-level\s+)?contract\.?", lead, re.I)
-        if not contract:
+        terms = signing_terms(story, english, owner)
+        if not terms:
             return None
-        years = ("one", "two", "three", "four", "five", "six", "seven", "eight").index(contract[1].lower()) + 1
         return {"version": 1, "source_hash": snapshot(story)["content_hash"],
                 "claims": [{"subject": pid, "club": club, "kind": "signing", "modality": "confirmed",
-                            "date": story.date.date().isoformat(), "years": years,
-                            "phase": "entry_level" if contract[2] else "standard", "evidence": lead}],
+                            **terms}],
                 "actor_name": record["ru"], "club_name": teams[club], "club_alias": [city, nickname]}
     if not re.search(subject + r"\s+(?:is\s+)?(?:(?:likely|expected)\s+to\s+|could\s+|will\s+)?"
                      r"(?:return(?: to| for)|rejoin|practiced with|practices with|of)\s+(?:the\s+)?" + owner,
@@ -737,6 +773,8 @@ def render(packet: dict) -> str:
         label = "контракт новичка" if signing["phase"] == "entry_level" else "контракт"
         headline = (f"{packet['actor_name']} подписал {label} с «{packet['club_name']}» "
                     f"на {years} {plural(years, ('год', 'года', 'лет'))}")
+        if signing.get("date_basis") == "action_weekday":
+            return headline + f"\n\nДата подписания — {day(signing)}."
         return headline + f"\n\nКлуб объявил о подписании {day(signing)}."
     body = f"Команда — «{packet['club_name']}»."
     if expectation and practice:
@@ -774,7 +812,7 @@ def revision(packet: dict) -> dict:
             facts["action_timezone"] = main["action_timezone"]
     return {"version": 1, "family": "signing" if signing else "health", "actors": actors,
             "clubs": [main["club"]], "effective_date": main["date"],
-            "date_basis": ("explicit" if signing else
+            "date_basis": (main.get("date_basis", "explicit") if signing else
                            ("publication_date" if main["kind"] == "activation" else "action_weekday")),
             "phase": (main["phase"] if signing else
                       {"season_debut": "return", "expected_debut": "expected_return",

@@ -1,9 +1,14 @@
 """Match narratives built from relations, never reconstructed by a language model."""
 
-from news.digest import SUFFIX
+from news.digest import SUFFIX, GoalieLead
 
 
 def night_lead(reports, players, teams, highlights=None):
+    intro = night_intro(reports, players, teams, highlights)
+    return intro.text if intro else None
+
+
+def night_intro(reports, players, teams, highlights=None):
     # The lead must describe the same game as the selected headline highlight.
     # Otherwise a goalie from another game can hijack the post's opening.
     if highlights:
@@ -21,8 +26,9 @@ def night_lead(reports, players, teams, highlights=None):
                   else (game.away_score, game.home_score))
     if own <= other:
         return None
-    return (f"{players[str(goalie.pid)]['surname']} отразил {goalie.saves} из {goalie.shots} бросков. "
+    text = (f"{players[str(goalie.pid)]['surname']} отразил {goalie.saves} из {goalie.shots} бросков. "
             f"{teams[goalie.team]} — {teams[opponent]} {own}:{other}{SUFFIX.get(game.last_period, '')}.")
+    return GoalieLead(text, goalie.pid, goalie.saves, goalie.shots)
 
 
 def comeback(game, scoring):
